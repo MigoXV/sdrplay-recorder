@@ -199,16 +199,17 @@ class SoapySdrPlayBackend(SdrHardware):
         return _float_audio_to_pcm_int16(audio, gain, self._peak_state)
 
     def _demodulate_fm(self, samples: np.ndarray) -> np.ndarray:
+        limited = _limit_complex_magnitude(samples)
         prev = self._prev_iq
         if prev is None:
-            prev = samples[0]
+            prev = limited[0]
 
-        shifted = np.empty_like(samples)
+        shifted = np.empty_like(limited)
         shifted[0] = prev
-        shifted[1:] = samples[:-1]
-        self._prev_iq = samples[-1]
+        shifted[1:] = limited[:-1]
+        self._prev_iq = limited[-1]
 
-        prod = samples * np.conjugate(shifted)
+        prod = limited * np.conjugate(shifted)
         return np.angle(prod).astype(np.float32) / np.pi
 
     def _demodulate_am(self, samples: np.ndarray) -> np.ndarray:
@@ -223,10 +224,10 @@ class SoapySdrPlayBackend(SdrHardware):
         if mode == DemodMode.FM:
             desired_if_rate = min(input_rate, max(target_rate * 5, 240_000))
             channel_cutoff_hz = min(
-                120_000.0,
-                max(80_000.0, config.tuning.rf_bandwidth_hz * 0.5),
+                100_000.0,
+                max(75_000.0, config.tuning.rf_bandwidth_hz * 0.45),
             )
-            audio_cutoff_hz = min(16_000.0, target_rate * 0.45)
+            audio_cutoff_hz = min(15_000.0, target_rate * 0.42)
         elif mode == DemodMode.AM:
             desired_if_rate = min(input_rate, max(target_rate * 4, 96_000))
             channel_cutoff_hz = min(12_000.0, input_rate * 0.2)
@@ -324,6 +325,14 @@ def _extract_samples_read(result: int | types.SimpleNamespace | object) -> int:
     return 0
 
 
+def _limit_complex_magnitude(samples: np.ndarray) -> np.ndarray:
+    if samples.size == 0:
+        return samples
+    magnitude = np.abs(samples).astype(np.float32, copy=False)
+    magnitude = np.maximum(magnitude, np.float32(1e-12))
+    return (samples / magnitude).astype(np.complex64, copy=False)
+
+
 def _resample_audio(
     samples: np.ndarray,
     source_rate: int,
@@ -354,7 +363,7 @@ def _apply_deemphasis(
         return samples
 
     dt = 1.0 / sample_rate
-    rc = deemphasis_ms / 1000.0
+    rc = _resolve_deemphasis_seconds(deemphasis_ms)
     alpha = dt / (rc + dt)
     out = np.empty_like(samples, dtype=np.float32)
     last = state[0]
@@ -363,6 +372,14 @@ def _apply_deemphasis(
         out[idx] = last
     state[0] = last
     return out
+
+
+def _resolve_deemphasis_seconds(value: float) -> float:
+    if value <= 0:
+        return 0.0
+    if value >= 1.0:
+        return value / 1_000_000.0
+    return value / 1000.0
 
 
 def _float_audio_to_pcm_int16(samples: np.ndarray, gain: float, peak_state: np.ndarray) -> np.ndarray:

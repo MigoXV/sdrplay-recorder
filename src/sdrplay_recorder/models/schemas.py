@@ -96,10 +96,10 @@ class DemodulationConfig(BaseModel):
         description="Post gain on output audio stream.",
     )
     deemphasis_ms: float | None = Field(
-        default=75.0,
+        default=50.0,
         ge=0.0,
         le=500.0,
-        description="Optional de-emphasis time in ms.",
+        description="Optional de-emphasis constant. Historical field name; values >= 1 are interpreted as microseconds.",
     )
 
 
