@@ -50,7 +50,7 @@ def parse_args() -> argparse.Namespace:
         help="Demod mode",
     )
     parser.add_argument("--if-gain-db", type=float, default=None, help="IF gain (manual mode)")
-    parser.add_argument("--agc", action="store_true", help="Enable AGC")
+    parser.add_argument("--agc", action="store_true", default=True, help="Enable AGC")
     parser.add_argument(
         "--record-wav",
         action="store_true",

@@ -115,7 +115,7 @@ if App is not None:
                     yield Static("解调模式:")
                     yield Input(value=DemodMode.FM.value, id="demod-mode")
                     yield Static("AGC:")
-                    yield Switch(id="agc", value=False)
+                    yield Switch(id="agc", value=True)
                     yield Button("Start", id="start")
                     yield Button("Stop", id="stop")
                     yield Button("Apply", id="apply")
