@@ -7,6 +7,7 @@ import asyncio
 import signal
 from pathlib import Path
 import sys
+import time
 
 import numpy as np
 import httpx
@@ -51,6 +52,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--restart", action="store_true", default=True, help="Restart service stream if already running")
     parser.add_argument("--no-restart", dest="restart", action="store_false")
     parser.add_argument("--duration", type=float, default=0.0, help="Auto stop after N seconds (0 means continuous)")
+    parser.add_argument(
+        "--wait-server",
+        type=float,
+        default=12.0,
+        help="Seconds to wait for server before giving up",
+    )
     parser.add_argument("--show-stats", action="store_true", default=False)
     return parser.parse_args()
 
@@ -123,6 +130,31 @@ async def _post_json(client: httpx.AsyncClient, method: str, path: str, payload:
     return response
 
 
+def _format_exc(exc: Exception) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+async def _wait_for_server(client: httpx.AsyncClient, timeout_seconds: float) -> None:
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    paths = ("/health", "/api/health")
+    last_error: Exception | None = None
+
+    while time.monotonic() < deadline:
+        for path in paths:
+            try:
+                resp = await client.get(path, timeout=2.0)
+                if resp.status_code == 200:
+                    return
+                print(f"[server] health check {path} -> HTTP {resp.status_code}")
+            except Exception as exc:  # pragma: no cover - network behavior varies by environment
+                last_error = exc
+        await asyncio.sleep(0.8)
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("server health check failed")
+
+
 async def _ensure_stream_started(client: httpx.AsyncClient, args: argparse.Namespace) -> None:
     config = _build_config(args)
     try:
@@ -181,10 +213,13 @@ async def main() -> int:
 
     async with httpx.AsyncClient(base_url=base_url, timeout=30.0) as client:
         try:
-            health = await client.get("/health")
-            health.raise_for_status()
+            await _wait_for_server(client, timeout_seconds=args.wait_server)
         except Exception as exc:
-            print(f"server unavailable: {exc}")
+            print(f"server unavailable: {_format_exc(exc)}")
+            print("please confirm:")
+            print("- service process is running")
+            print("- server URL is reachable")
+            print("- run: curl http://127.0.0.1:8080/health")
             return 2
 
         try:
