@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PYTHON_BIN="/home/radxa/.cache/pypoetry/virtualenvs/sdrplay-recorder-0wxo1ZIT-py3.10/bin/python"
 SDR_BACKEND="soapy"
-SDR_HOST="0.0.0.0"
+SDR_HOST="127.0.0.1"
 SDR_PORT="8080"
 SDR_QUEUE_MAXSIZE="32"
 
