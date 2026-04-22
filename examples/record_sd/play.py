@@ -42,7 +42,14 @@ def parse_args() -> argparse.Namespace:
         help="Hardware/tuner sampling rate (Hz)",
     )
     parser.add_argument("--rf-bandwidth", type=int, default=200_000, help="RF bandwidth (Hz)")
+    parser.add_argument("--ppm", type=float, default=0.0, help="Tuner frequency correction in ppm")
     parser.add_argument("--audio-gain", type=float, default=1.0, help="Audio gain for demod chain")
+    parser.add_argument(
+        "--deemphasis-us",
+        type=float,
+        default=50.0,
+        help="FM deemphasis constant in microseconds",
+    )
     parser.add_argument(
         "--demod-mode",
         choices=[mode.value for mode in DemodMode],
@@ -106,7 +113,9 @@ async def main() -> int:
     config.tuning.center_frequency_hz = args.center_frequency
     config.tuning.sample_rate_hz = args.rf_sample_rate
     config.tuning.rf_bandwidth_hz = args.rf_bandwidth
+    config.tuning.ppm = args.ppm
     config.demodulation.audio_gain = args.audio_gain
+    config.demodulation.deemphasis_ms = args.deemphasis_us
     config.demodulation.mode = args.demod_mode
     config.demodulation.enabled = True
     config.tuning.agc_enabled = args.agc

@@ -46,7 +46,6 @@ class SoapySdrPlayBackend(SdrHardware):
         self._audio_dc_sos: np.ndarray | None = None
         self._audio_dc_zi: np.ndarray | None = None
         self._deemphasis_state = np.zeros(1, dtype=np.float32)
-        self._peak_state = np.ones(1, dtype=np.float32)
 
     async def configure(self, config: StreamConfig) -> None:
         self._config = config
@@ -127,6 +126,12 @@ class SoapySdrPlayBackend(SdrHardware):
                 0,
                 config.tuning.center_frequency_hz,
             )
+        if config.tuning.ppm and hasattr(self._device, "setFrequencyCorrection"):
+            self._device.setFrequencyCorrection(
+                self._soapy_stream_constants,
+                0,
+                float(config.tuning.ppm),
+            )
         self._device.setSampleRate(
             self._soapy_stream_constants,
             0,
@@ -196,7 +201,7 @@ class SoapySdrPlayBackend(SdrHardware):
                 self._audio_dc_sos, audio, zi=self._audio_dc_zi
             )
 
-        return _float_audio_to_pcm_int16(audio, gain, self._peak_state)
+        return _float_audio_to_pcm_int16(audio, gain)
 
     def _demodulate_fm(self, samples: np.ndarray) -> np.ndarray:
         limited = _limit_complex_magnitude(samples)
@@ -279,7 +284,6 @@ class SoapySdrPlayBackend(SdrHardware):
     def _reset_dsp_state(self) -> None:
         self._prev_iq = None
         self._deemphasis_state = np.zeros(1, dtype=np.float32)
-        self._peak_state = np.ones(1, dtype=np.float32)
 
         if self._iq_sos is not None:
             zi = signal.sosfilt_zi(self._iq_sos).astype(np.float32)
@@ -382,13 +386,8 @@ def _resolve_deemphasis_seconds(value: float) -> float:
     return value / 1000.0
 
 
-def _float_audio_to_pcm_int16(samples: np.ndarray, gain: float, peak_state: np.ndarray) -> np.ndarray:
+def _float_audio_to_pcm_int16(samples: np.ndarray, gain: float) -> np.ndarray:
     audio = samples.astype(np.float32, copy=False) * np.float32(gain)
-    current_peak = float(np.max(np.abs(audio))) if audio.size else 0.0
-    tracked_peak = max(current_peak, float(peak_state[0]) * 0.98)
-    if tracked_peak < 1e-4:
-        tracked_peak = 1.0
-    peak_state[0] = tracked_peak
-    audio = audio / tracked_peak
+    audio = np.tanh(audio)
     scaled = np.clip(audio * 32767.0, -32768, 32767)
     return scaled.astype(np.int16)

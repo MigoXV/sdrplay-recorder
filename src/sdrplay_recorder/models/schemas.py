@@ -42,13 +42,13 @@ class SdrTuningConfig(BaseModel):
         description="Receive center frequency in Hertz.",
     )
     sample_rate_hz: int = Field(
-        default=48_000,
+        default=1_000_000,
         ge=100_000,
         le=10_000_000,
         description="SDR device sample rate in Hertz.",
     )
     rf_bandwidth_hz: int = Field(
-        default=20_000_000,
+        default=200_000,
         ge=1_000,
         le=80_000_000,
         description="RF bandwidth in Hertz.",

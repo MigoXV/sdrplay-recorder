@@ -7,10 +7,16 @@ import asyncio
 from datetime import datetime
 from pathlib import Path
 import wave
+
 import numpy as np
 
-from sdrplay_recorder.hardware import AudioChunk, SdrHardwareError, MockSdrBackend, SoapySdrPlayBackend
-from sdrplay_recorder.models import StreamConfig
+from sdrplay_recorder.hardware import (
+    AudioChunk,
+    MockSdrBackend,
+    SdrHardwareError,
+    SoapySdrPlayBackend,
+)
+from sdrplay_recorder.models import DemodMode, StreamConfig
 
 
 def parse_args() -> argparse.Namespace:
@@ -32,6 +38,60 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=48_000,
         help="Output sample rate",
+    )
+    parser.add_argument(
+        "--center-frequency",
+        type=int,
+        default=90_500_000,
+        help="SDR center frequency (Hz)",
+    )
+    parser.add_argument(
+        "--rf-sample-rate",
+        type=int,
+        default=1_000_000,
+        help="Hardware/tuner sampling rate (Hz)",
+    )
+    parser.add_argument(
+        "--rf-bandwidth",
+        type=int,
+        default=200_000,
+        help="RF bandwidth (Hz)",
+    )
+    parser.add_argument(
+        "--ppm",
+        type=float,
+        default=0.0,
+        help="Tuner frequency correction in ppm",
+    )
+    parser.add_argument(
+        "--audio-gain",
+        type=float,
+        default=1.0,
+        help="Audio gain for demod chain",
+    )
+    parser.add_argument(
+        "--deemphasis-us",
+        type=float,
+        default=50.0,
+        help="FM deemphasis constant in microseconds",
+    )
+    parser.add_argument(
+        "--demod-mode",
+        choices=[mode.value for mode in DemodMode],
+        default=DemodMode.FM.value,
+        help="Demod mode",
+    )
+    parser.add_argument(
+        "--if-gain-db",
+        type=float,
+        default=None,
+        help="IF gain (manual mode)",
+    )
+    parser.add_argument(
+        "--agc",
+        action="store_true",
+        default=True,
+        help="Enable AGC",
     )
     return parser.parse_args()
 
@@ -80,6 +140,16 @@ async def main() -> int:
         backend = SoapySdrPlayBackend()
 
     config = StreamConfig()
+    config.tuning.center_frequency_hz = args.center_frequency
+    config.tuning.sample_rate_hz = args.rf_sample_rate
+    config.tuning.rf_bandwidth_hz = args.rf_bandwidth
+    config.tuning.ppm = args.ppm
+    config.tuning.agc_enabled = args.agc
+    if args.if_gain_db is not None:
+        config.tuning.if_gain_db = args.if_gain_db
+    config.demodulation.audio_gain = args.audio_gain
+    config.demodulation.deemphasis_ms = args.deemphasis_us
+    config.demodulation.mode = args.demod_mode
     config.webrtc.target_sample_rate_hz = args.sample_rate
 
     out_dir = _make_output_dir()
