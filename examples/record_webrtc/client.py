@@ -27,7 +27,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Realtime WebRTC SDR playback client")
     parser.add_argument(
         "--server",
-        default="http://127.0.0.1:8080",
+        default="http://127.0.0.1:8081",
         help="SDR recorder base URL",
     )
     parser.add_argument(
@@ -165,7 +165,19 @@ async def _ensure_stream_started(client: httpx.AsyncClient, args: argparse.Names
         if exc.response.status_code != 409 or not args.restart:
             raise
 
+        detail = getattr(exc.response, "text", "")
+        if detail:
+            print(f"stream already running, try restart: {detail}")
+
     await _post_json(client, "POST", "/api/stream/stop", None)
+
+    for _ in range(15):
+        response = await client.get("/api/stream/status")
+        status = response.json()
+        if status.get("running", False) is False:
+            break
+        await asyncio.sleep(0.2)
+
     await _post_json(client, "POST", "/api/stream/start", {"config": config})
 
 
