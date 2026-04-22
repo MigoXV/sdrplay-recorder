@@ -38,10 +38,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--rf-sample-rate",
         type=int,
-        default=48_000,
+        default=1_000_000,
         help="Hardware/tuner sampling rate (Hz)",
     )
-    parser.add_argument("--rf-bandwidth", type=int, default=20_000_000, help="RF bandwidth (Hz)")
+    parser.add_argument("--rf-bandwidth", type=int, default=200_000, help="RF bandwidth (Hz)")
     parser.add_argument("--audio-gain", type=float, default=1.0, help="Audio gain for demod chain")
     parser.add_argument(
         "--demod-mode",
