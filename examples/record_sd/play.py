@@ -32,7 +32,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--center-frequency",
         type=int,
-        default=102_300_000,
+        default=90_500_000,
         help="SDR center frequency (Hz)",
     )
     parser.add_argument(
