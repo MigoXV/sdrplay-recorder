@@ -12,11 +12,12 @@ import time
 import numpy as np
 import httpx
 from aiortc import RTCPeerConnection, RTCSessionDescription
+from aiortc.mediastreams import MediaStreamError
 
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
+ROOT_DIR = Path(__file__).resolve().parents[2]
 SRC_DIR = ROOT_DIR / "src"
-if str(SRC_DIR) not in sys.path:
+if SRC_DIR.exists() and str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from sdrplay_recorder.streaming.audio_buffer import PcmPlaybackBuffer
@@ -243,13 +244,16 @@ async def main() -> int:
             if track.kind != "audio":
                 return
 
-            while not stop_event.is_set():
-                frame = await track.recv()
-                raw = frame.to_ndarray(format="s16")
-                mono = _to_mono_int16(raw)
-                source_rate = getattr(frame, "sample_rate", args.sample_rate) or args.sample_rate
-                mono = _resample_int16(mono, int(source_rate), args.sample_rate)
-                playback_buffer.push(mono)
+            try:
+                while not stop_event.is_set():
+                    frame = await track.recv()
+                    raw = frame.to_ndarray(format="s16")
+                    mono = _to_mono_int16(raw)
+                    source_rate = getattr(frame, "sample_rate", args.sample_rate) or args.sample_rate
+                    mono = _resample_int16(mono, int(source_rate), args.sample_rate)
+                    playback_buffer.push(mono)
+            except MediaStreamError:
+                stop_event.set()
 
         pc.addTransceiver("audio", direction="recvonly")
         offer = await pc.createOffer()

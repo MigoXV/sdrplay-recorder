@@ -5,16 +5,14 @@ SDRplay 音频推流服务（FastAPI + WebRTC），采用可热插拔硬件适�
 ## 运行
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -e .
-uvicorn src.sdrplay_recorder.commands.app:app --host 0.0.0.0 --port 8080
+poetry install
+poetry run python -m sdrplay_recorder.commands.app
 ```
 
 也可以用脚本入口：
 
 ```bash
-sdrplay-recorder
+poetry run sdrplay-recorder
 ```
 
 ## 配置
