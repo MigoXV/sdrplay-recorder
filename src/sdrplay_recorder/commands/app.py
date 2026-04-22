@@ -12,7 +12,7 @@ from sdrplay_recorder.settings import ServiceSettings
 
 
 def build_app() -> FastAPI:
-    return create_app(ServiceSettings.from_env())
+    return create_app(ServiceSettings())
 
 
 def main(
