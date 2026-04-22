@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import queue
 from typing import Any
 
 import numpy as np
 
 from sdrplay_recorder.hardware import AudioChunk, SdrHardwareError, MockSdrBackend, SoapySdrPlayBackend
 from sdrplay_recorder.models import DemodMode, StreamConfig
+from sdrplay_recorder.streaming.audio_buffer import PcmPlaybackBuffer
 
 
 def parse_args() -> argparse.Namespace:
@@ -88,11 +88,12 @@ if App is not None:
             self._backend_name = backend_name
             self._backend: Any = None
             self._producer_task: asyncio.Task[None] | None = None
-            self._queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=32)
+            self._playback_buffer = PcmPlaybackBuffer(max_buffered_samples=96_000)
             self._stop_event = asyncio.Event()
             self._running = False
             self._audio_stream = None
             self._sample_rate = 48_000
+            self._last_audio_status = "idle"
             self._stop_event.clear()
 
         def compose(self) -> ComposeResult:
@@ -122,10 +123,15 @@ if App is not None:
                     yield Button("Quit", id="quit", variant="error")
                 with Vertical(classes="panel status"):
                     yield Static("状态: 未启动", id="status")
+                    yield Static("buffer: buffered=0 underruns=0 overflows=0 dropped=0", id="buffer-stats")
+                    yield Static("audio: idle", id="audio-status")
                     yield Static("log:")
                     yield Static("", id="log")
             yield Header()
             yield Footer()
+
+        def on_mount(self) -> None:
+            self.set_interval(0.25, self._refresh_stats)
 
         def _set_status(self, text: str) -> None:
             status = self.query_one("#status", Static)
@@ -134,6 +140,17 @@ if App is not None:
         def _log(self, text: str) -> None:
             log = self.query_one("#log", Static)
             log.update(text)
+
+        def _refresh_stats(self) -> None:
+            stats = self._playback_buffer.stats()
+            self.query_one("#buffer-stats", Static).update(
+                "buffer:"
+                f" buffered={stats.buffered_samples}"
+                f" underruns={stats.underruns}"
+                f" overflows={stats.overflows}"
+                f" dropped={stats.dropped_samples}"
+            )
+            self.query_one("#audio-status", Static).update(f"audio: {self._last_audio_status}")
 
         def _build_config(self) -> StreamConfig:
             center = int(self._input_value("center-frequency"))
@@ -170,16 +187,16 @@ if App is not None:
                 return default or ""
 
         def _audio_callback(self, outdata, frames, time_info, status):
+            del time_info
             if status:
+                self._last_audio_status = str(status)
                 self.call_from_thread(self._log, f"{status}")
-            try:
-                data = self._queue.get_nowait()
-            except queue.Empty:
-                data = None
+            else:
+                self._last_audio_status = "ok"
+
+            data = self._playback_buffer.pop(frames)
             out = np.zeros((frames, 1), dtype=np.int16)
-            if data is not None:
-                n = min(len(data), frames)
-                out[:n, 0] = data[:n]
+            out[:, 0] = data
             outdata[:] = out
 
         async def _producer_loop(self, backend, config: StreamConfig) -> None:
@@ -192,9 +209,7 @@ if App is not None:
                     samples = _to_mono_int16(chunk, self._sample_rate)
                     if samples.size == 0:
                         continue
-                    if self._queue.full():
-                        _ = self._queue.get_nowait()
-                    self._queue.put_nowait(samples)
+                    self._playback_buffer.push(samples)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
@@ -209,6 +224,10 @@ if App is not None:
                 raise OfflineError("sounddevice 未安装: pip install sounddevice")
 
             config = self._build_config()
+            self._playback_buffer = PcmPlaybackBuffer(
+                max_buffered_samples=max(self._sample_rate * 2, 4096)
+            )
+            self._last_audio_status = "ok"
 
             if self._backend_name == "mock":
                 self._backend = MockSdrBackend()
@@ -250,6 +269,8 @@ if App is not None:
                 self._audio_stream.close()
                 self._audio_stream = None
 
+            self._playback_buffer.clear()
+            self._last_audio_status = "idle"
             self._running = False
             self._set_status("已停止")
             self._log("stopped")

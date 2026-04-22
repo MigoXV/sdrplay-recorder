@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import queue
 from datetime import datetime
 from pathlib import Path
 
@@ -16,6 +15,7 @@ import numpy as np
 
 from sdrplay_recorder.hardware import AudioChunk, SdrHardwareError, MockSdrBackend, SoapySdrPlayBackend
 from sdrplay_recorder.models import DemodMode, StreamConfig
+from sdrplay_recorder.streaming.audio_buffer import PcmPlaybackBuffer
 
 
 def parse_args() -> argparse.Namespace:
@@ -123,7 +123,7 @@ async def main() -> int:
         config.tuning.if_gain_db = args.if_gain_db
     config.webrtc.target_sample_rate_hz = args.sample_rate
 
-    q: queue.Queue[np.ndarray] = queue.Queue(maxsize=16)
+    playback_buffer = PcmPlaybackBuffer(max_buffered_samples=args.sample_rate * 2)
     stop_event = asyncio.Event()
     total_samples = 0
     target_samples = args.seconds * args.sample_rate if args.seconds > 0 else 0
@@ -139,16 +139,13 @@ async def main() -> int:
         wav_writer.setframerate(args.sample_rate)
 
     def callback(outdata, frames, time_info, status):
+        del time_info
         if status:
             print(f"[audio] {status}")
-        try:
-            data = q.get_nowait()
-            out = np.zeros((frames, args.channels), dtype=np.int16)
-            n = min(len(data), frames)
-            out[:n, 0] = data[:n]
-            outdata[:] = out
-        except queue.Empty:
-            outdata.fill(0)
+        data = playback_buffer.pop(frames)
+        out = np.zeros((frames, args.channels), dtype=np.int16)
+        out[:, 0] = data
+        outdata[:] = out
 
     async def producer() -> None:
         nonlocal total_samples
@@ -158,9 +155,7 @@ async def main() -> int:
             while not stop_event.is_set():
                 chunk = await backend.read_audio_chunk()
                 samples = _to_mono_int16(chunk, args.sample_rate)
-                if q.full():
-                    _ = q.get_nowait()
-                q.put_nowait(samples)
+                playback_buffer.push(samples)
                 total_samples += len(samples)
                 if wav_writer is not None and samples.size:
                     wav_writer.writeframes(samples.tobytes())
@@ -202,6 +197,14 @@ async def main() -> int:
 
     if wav_path is not None:
         print(f"wav saved: {wav_path}")
+    stats = playback_buffer.stats()
+    print(
+        "buffer stats:"
+        f" buffered={stats.buffered_samples}"
+        f" underruns={stats.underruns}"
+        f" overflows={stats.overflows}"
+        f" dropped_samples={stats.dropped_samples}"
+    )
     print("done")
     return 0
 
