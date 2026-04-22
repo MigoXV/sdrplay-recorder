@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from dataclasses import dataclass
 
 
-class ServiceSettings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="SDR_PLAY_", env_file=".env")
+@dataclass
+class ServiceSettings:
+    """Runtime settings for the service."""
 
-    host: str = Field(default="0.0.0.0")
-    port: int = Field(default=8080)
-    queue_maxsize: int = Field(default=32)
-    backend: str = Field(default="mock")
+    host: str = "0.0.0.0"
+    port: int = 8080
+    queue_maxsize: int = 32
+    backend: str = "mock"

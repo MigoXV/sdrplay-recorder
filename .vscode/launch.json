@@ -19,6 +19,15 @@
             "program": "${workspaceFolder}/tests/demo_sdrplay/demo01.py",
             "envFile": "${workspaceFolder}/.env",
             "console": "integratedTerminal"
+        },
+        {
+            "name": "SDRplay: 启动服务（envfile）",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "sdrplay_recorder.commands.app",
+            "args": [],
+            "envFile": "${workspaceFolder}/.env",
+            "console": "integratedTerminal"
         }
     ]
 }
