@@ -165,7 +165,14 @@ async def _ensure_stream_started(client: httpx.AsyncClient, args: argparse.Names
         if exc.response.status_code != 409 or not args.restart:
             raise
 
-        detail = getattr(exc.response, "text", "")
+        detail = ""
+        try:
+            detail = exc.response.json().get("detail", "")
+        except Exception:
+            detail = getattr(exc.response, "text", "")
+        if "Stream already running" not in detail:
+            raise exc
+
         if detail:
             print(f"stream already running, try restart: {detail}")
 
