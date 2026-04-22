@@ -42,11 +42,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--demod-mode",
         choices=["fm", "am", "usb", "lsb", "raw_passthrough"],
-        default="am",
+        default="fm",
     )
     parser.add_argument("--if-gain-db", type=float, default=None)
     parser.add_argument("--agc", action="store_true", default=True)
-    parser.add_argument("--sample-rate", type=int, default=24_000)
+    parser.add_argument("--sample-rate", type=int, default=48_000)
     parser.add_argument("--opus-bitrate", type=int, default=64_000)
     parser.add_argument("--restart", action="store_true", default=True, help="Restart service stream if already running")
     parser.add_argument("--no-restart", dest="restart", action="store_false")
@@ -283,4 +283,3 @@ async def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(asyncio.run(main()))
-
