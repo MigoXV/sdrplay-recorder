@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import signal
 import threading
 import time
@@ -137,36 +138,10 @@ async def _post_json(client: httpx.AsyncClient, method: str, path: str, payload:
     return response
 
 
-def _format_exc(exc: Exception) -> str:
-    detail = str(exc).strip()
-    if detail:
-        return f"{type(exc).__name__}: {detail}"
-    return f"{type(exc).__name__}: {repr(exc)}"
-
-
-def _response_detail(response: httpx.Response) -> str:
-    try:
-        payload = response.json()
-    except Exception:
-        return response.text.strip()
-
-    if isinstance(payload, dict):
-        detail = payload.get("detail")
-        if detail is not None:
-            return str(detail).strip()
-    return str(payload).strip()
-
-
-def _format_http_error(exc: httpx.HTTPStatusError) -> str:
-    detail = _response_detail(exc.response)
-    suffix = f" detail={detail}" if detail else ""
-    return f"{type(exc).__name__}: HTTP {exc.response.status_code}{suffix}"
-
-
 async def _wait_for_server(client: httpx.AsyncClient, timeout_seconds: float) -> None:
     deadline = time.monotonic() + max(0.0, timeout_seconds)
     paths = ("/health", "/api/health")
-    last_error: Exception | None = None
+    last_error: httpx.HTTPError | None = None
 
     while time.monotonic() < deadline:
         for path in paths:
@@ -175,7 +150,7 @@ async def _wait_for_server(client: httpx.AsyncClient, timeout_seconds: float) ->
                 if resp.status_code == 200:
                     return
                 print(f"[server] health check {path} -> HTTP {resp.status_code}")
-            except Exception as exc:  # pragma: no cover - network behavior varies by environment
+            except httpx.HTTPError as exc:  # pragma: no cover - network behavior varies by environment
                 last_error = exc
         await asyncio.sleep(0.8)
 
@@ -196,7 +171,7 @@ async def _ensure_stream_started(client: httpx.AsyncClient, args: SimpleNamespac
         detail = ""
         try:
             detail = exc.response.json().get("detail", "")
-        except Exception:
+        except ValueError:
             detail = getattr(exc.response, "text", "")
         if "Stream already running" not in detail:
             raise exc
@@ -216,11 +191,9 @@ async def _ensure_stream_started(client: httpx.AsyncClient, args: SimpleNamespac
     await _post_json(client, "POST", "/api/stream/start", {"config": config})
 
 
-async def _stop_stream(client: httpx.AsyncClient) -> None:
-    try:
+async def _best_effort_stop_stream(client: httpx.AsyncClient) -> None:
+    with suppress(httpx.HTTPError):
         await _post_json(client, "POST", "/api/stream/stop", None)
-    except Exception:
-        pass
 
 
 async def _run(args: SimpleNamespace) -> int:
@@ -229,12 +202,7 @@ async def _run(args: SimpleNamespace) -> int:
         args.center_frequency = freq
         print(f"preset: {label} {freq} Hz")
 
-    try:
-        import sounddevice as sd
-    except Exception as exc:
-        print(f"sounddevice missing: {exc}")
-        print("pip install sounddevice")
-        return 1
+    import sounddevice as sd
 
     base_url = args.server.rstrip("/")
     playback_buffer = PcmPlaybackBuffer(max_buffered_samples=max(1, args.sample_rate * 4))
@@ -277,54 +245,39 @@ async def _run(args: SimpleNamespace) -> int:
             loop.add_signal_handler(sig, _request_stop)
 
     async with httpx.AsyncClient(base_url=base_url, timeout=30.0) as client:
+        pc: RTCPeerConnection | None = None
+        stream_started = False
         try:
             await _wait_for_server(client, timeout_seconds=args.wait_server)
-        except Exception as exc:
-            print(f"server unavailable: {_format_exc(exc)}")
-            print("please confirm:")
-            print("- service process is running")
-            print("- server URL is reachable")
-            print("- run: curl http://127.0.0.1:28901/health")
-            return 2
-
-        try:
             await _ensure_stream_started(client, args)
-        except Exception as exc:
-            if isinstance(exc, httpx.HTTPStatusError):
-                print(f"stream start failed: {_format_http_error(exc)}")
-            else:
-                print(f"stream start failed: {_format_exc(exc)}")
-            return 3
+            stream_started = True
+            pc = RTCPeerConnection()
 
-        pc = RTCPeerConnection()
+            @pc.on("connectionstatechange")
+            async def _on_connection_change() -> None:
+                state = pc.connectionState
+                print(f"rtc state: {state}")
+                if state in {"failed", "closed", "disconnected"}:
+                    stop_event.set()
 
-        @pc.on("connectionstatechange")
-        async def _on_connection_change() -> None:
-            state = pc.connectionState
-            print(f"rtc state: {state}")
-            if state in {"failed", "closed", "disconnected"}:
-                stop_event.set()
+            @pc.on("track")
+            async def _on_track(track) -> None:
+                print(f"track: kind={track.kind}")
+                if track.kind != "audio":
+                    return
 
-        @pc.on("track")
-        async def _on_track(track) -> None:
-            print(f"track: kind={track.kind}")
-            if track.kind != "audio":
-                return
+                try:
+                    while not stop_event.is_set():
+                        frame = await track.recv()
+                        mono = _frame_to_mono_int16(frame, args.sample_rate)
+                        playback_buffer.push(mono)
+                except MediaStreamError:
+                    stop_event.set()
 
-            try:
-                while not stop_event.is_set():
-                    frame = await track.recv()
-                    mono = _frame_to_mono_int16(frame, args.sample_rate)
-                    playback_buffer.push(mono)
-            except MediaStreamError:
-                stop_event.set()
+            pc.addTransceiver("audio", direction="recvonly")
+            offer = await pc.createOffer()
+            await pc.setLocalDescription(offer)
 
-        pc.addTransceiver("audio", direction="recvonly")
-        offer = await pc.createOffer()
-        await pc.setLocalDescription(offer)
-
-        phase = "POST /api/webrtc/offer"
-        try:
             answer_resp = await _post_json(
                 client,
                 "POST",
@@ -335,7 +288,6 @@ async def _run(args: SimpleNamespace) -> int:
                     "session_id": None,
                 },
             )
-            phase = "parse /api/webrtc/offer response JSON"
             answer = answer_resp.json()
             if not isinstance(answer, dict):
                 raise RuntimeError(f"unexpected answer payload: {type(answer).__name__}")
@@ -344,40 +296,23 @@ async def _run(args: SimpleNamespace) -> int:
             if not answer.get("type"):
                 raise RuntimeError("answer payload missing 'type'")
 
-            phase = "pc.setRemoteDescription(answer)"
             await pc.setRemoteDescription(
                 RTCSessionDescription(sdp=answer["sdp"], type=answer["type"])
             )
-        except httpx.HTTPStatusError as exc:
-            stop_event.set()
-            print(f"webrtc setup failed during {phase}: {_format_http_error(exc)}")
-            await _stop_stream(client)
-            return 4
-        except httpx.TimeoutException as exc:
-            stop_event.set()
-            print(f"webrtc setup failed during {phase}: {_format_exc(exc)}")
-            await _stop_stream(client)
-            return 4
-        except Exception as exc:
-            stop_event.set()
-            print(f"webrtc setup failed during {phase}: {_format_exc(exc)}")
-            await _stop_stream(client)
-            return 4
 
-        print(f"connected to {base_url}, frequency={args.center_frequency} Hz")
-        print("press Ctrl+C to stop")
+            print(f"connected to {base_url}, frequency={args.center_frequency} Hz")
+            print("press Ctrl+C to stop")
 
-        await _wait_for_playback_buffer(playback_buffer, stop_event, prebuffer_samples)
-        with sd.OutputStream(
-            samplerate=args.sample_rate,
-            channels=1,
-            dtype="int16",
-            callback=callback,
-            blocksize=callback_frames,
-            latency="high",
-        ) as stream:
-            stream.start()
-            try:
+            await _wait_for_playback_buffer(playback_buffer, stop_event, prebuffer_samples)
+            with sd.OutputStream(
+                samplerate=args.sample_rate,
+                channels=1,
+                dtype="int16",
+                callback=callback,
+                blocksize=callback_frames,
+                latency="high",
+            ) as stream:
+                stream.start()
                 if args.duration > 0:
                     try:
                         await asyncio.wait_for(stop_event.wait(), timeout=args.duration)
@@ -385,11 +320,13 @@ async def _run(args: SimpleNamespace) -> int:
                         pass
                 else:
                     await stop_event.wait()
-            except KeyboardInterrupt:
-                pass
-            finally:
-                await _stop_stream(client)
-                stop_event.set()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop_event.set()
+            if stream_started:
+                await _best_effort_stop_stream(client)
+            if pc is not None:
                 await pc.close()
 
         stats = playback_buffer.stats()

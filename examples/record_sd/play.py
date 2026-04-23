@@ -10,11 +10,12 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 import asyncio
+from contextlib import suppress
 
 import numpy as np
 import typer
 
-from sdrplay_recorder.hardware import AudioChunk, SdrHardwareError, SoapySdrPlayBackend
+from sdrplay_recorder.hardware import AudioChunk, SoapySdrPlayBackend
 from sdrplay_recorder.models import DemodMode, StreamConfig
 from sdrplay_recorder.streaming.audio_buffer import PcmPlaybackBuffer
 
@@ -74,6 +75,24 @@ async def _wait_for_playback_buffer(
         if asyncio.get_running_loop().time() >= deadline:
             return
         await asyncio.sleep(0.01)
+
+
+async def _wait_for_stop_or_failure(
+    stop_event: asyncio.Event,
+    producer_task: asyncio.Task[None],
+) -> None:
+    stop_waiter = asyncio.create_task(stop_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {stop_waiter, producer_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if producer_task in done:
+            await producer_task
+    finally:
+        stop_waiter.cancel()
+        with suppress(asyncio.CancelledError):
+            await stop_waiter
 
 
 def _parse_args_and_run(
@@ -149,15 +168,10 @@ def main(
 
 
 async def _run(args: SimpleNamespace) -> int:
-    try:
-        import sounddevice as sd  # type: ignore
-    except Exception as exc:  # pragma: no cover - missing optional dependency
-        print("sounddevice is not installed. Install with: pip install sounddevice")
-        return 2
+    import sounddevice as sd  # type: ignore
 
     if SoapySdrPlayBackend is None:
-        print("Soapy backend not available; install SoapySDR")
-        return 3
+        raise RuntimeError("Soapy backend not available; install SoapySDR")
     backend = SoapySdrPlayBackend()
 
     config = StreamConfig()
@@ -218,11 +232,9 @@ async def _run(args: SimpleNamespace) -> int:
                     stop_event.set()
         except asyncio.CancelledError:
             return
-        except Exception as exc:
-            print(f"[backend] {exc}")
-            stop_event.set()
 
     prod_task = asyncio.create_task(producer())
+    producer_failure: BaseException | None = None
 
     try:
         await _wait_for_playback_buffer(playback_buffer, stop_event, prebuffer_samples)
@@ -235,22 +247,25 @@ async def _run(args: SimpleNamespace) -> int:
             latency="high",
         ) as stream:
             stream.start()
-            if target_samples > 0:
-                await stop_event.wait()
-            else:
-                await asyncio.Future()
+            await _wait_for_stop_or_failure(stop_event, prod_task)
     except KeyboardInterrupt:
         print("stopped")
-    except SdrHardwareError as exc:
-        print(f"backend error: {exc}")
-        return 1
     finally:
         stop_event.set()
         prod_task.cancel()
-        await asyncio.gather(prod_task, return_exceptions=True)
+        [producer_result] = await asyncio.gather(prod_task, return_exceptions=True)
+        if (
+            producer_failure is None
+            and isinstance(producer_result, BaseException)
+            and not isinstance(producer_result, asyncio.CancelledError)
+        ):
+            producer_failure = producer_result
         await backend.stop()
         if wav_writer is not None:
             wav_writer.close()
+
+    if producer_failure is not None:
+        raise producer_failure
 
     if wav_path is not None:
         print(f"wav saved: {wav_path}")

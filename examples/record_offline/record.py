@@ -13,15 +13,17 @@ import numpy as np
 
 from sdrplay_recorder.hardware import (
     AudioChunk,
-    SdrHardwareError,
     SoapySdrPlayBackend,
 )
 from sdrplay_recorder.models import DemodMode, StreamConfig
 
 
 def _validate_options(
+    seconds: int,
     demod_mode: str,
 ) -> None:
+    if seconds <= 0:
+        raise typer.BadParameter("--seconds must be > 0")
     if demod_mode not in [mode.value for mode in DemodMode]:
         raise typer.BadParameter("--demod-mode must be one of FM/AM/USB/LSB/RAW_PASSTHROUGH")
 
@@ -69,6 +71,7 @@ def main(
     agc: bool = True,
 ) -> int:
     _validate_options(
+        seconds=seconds,
         demod_mode=demod_mode,
     )
 
@@ -89,13 +92,8 @@ def main(
 
 
 async def _run(args: SimpleNamespace) -> int:
-    if args.seconds <= 0:
-        print("--seconds must be > 0")
-        return 2
-
     if SoapySdrPlayBackend is None:
-        print("Soapy backend not available; install SoapySDR")
-        return 3
+        raise RuntimeError("Soapy backend not available; install SoapySDR")
     backend = SoapySdrPlayBackend()
 
     config = StreamConfig()
@@ -144,9 +142,6 @@ async def _run(args: SimpleNamespace) -> int:
     except KeyboardInterrupt:
         print("stopped")
         return 0
-    except SdrHardwareError as exc:
-        print(f"backend error: {exc}")
-        return 1
     finally:
         wf.close()
         await backend.stop()

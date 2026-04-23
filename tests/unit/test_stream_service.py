@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 from aiortc import RTCPeerConnection, RTCSessionDescription
 
-from sdrplay_recorder.hardware.base import AudioChunk, SdrHardware
-from sdrplay_recorder.models import StreamConfig
+from sdrplay_recorder.hardware.base import AudioChunk, SdrHardware, SdrHardwareError
+from sdrplay_recorder.models import SessionState, StreamConfig
 from sdrplay_recorder.streaming import StreamService
 
 
@@ -59,6 +59,25 @@ class TightLoopHardware(SdrHardware):
         return AudioChunk(data=(b"\x00\x00" * 64), sample_rate=48_000, channels=1)
 
 
+class FailingStartHardware(SdrHardware):
+    @property
+    def is_running(self) -> bool:
+        return False
+
+    async def configure(self, config: StreamConfig) -> None:
+        del config
+        raise SdrHardwareError("driver missing")
+
+    async def start(self) -> None:
+        raise AssertionError("configure() should fail first")
+
+    async def stop(self) -> None:
+        return None
+
+    async def read_audio_chunk(self) -> AudioChunk:
+        raise AssertionError("read_audio_chunk() should never be called")
+
+
 class TestStreamService(unittest.IsolatedAsyncioTestCase):
     async def test_state_machine(self) -> None:
         service = StreamService(lambda: DummyHardware(), StreamConfig(), queue_maxsize=2)
@@ -76,6 +95,17 @@ class TestStreamService(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await service.start()
         await service.stop()
+
+    async def test_start_failure_marks_service_error_state(self) -> None:
+        service = StreamService(lambda: FailingStartHardware(), StreamConfig(), queue_maxsize=2)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            await service.start()
+
+        status = await service.status()
+        self.assertEqual(status.state, SessionState.ERROR)
+        self.assertIn("SdrHardwareError: driver missing", status.last_error or "")
+        self.assertIn("Failed to start stream", str(ctx.exception))
 
     async def test_producer_loop_yields_to_event_loop_for_tight_backends(self) -> None:
         service = StreamService(lambda: TightLoopHardware(), StreamConfig(), queue_maxsize=2)

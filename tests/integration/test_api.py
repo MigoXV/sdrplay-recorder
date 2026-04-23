@@ -5,6 +5,7 @@ import unittest
 from fastapi.testclient import TestClient
 
 from sdrplay_recorder.api.routes import create_app
+from sdrplay_recorder.hardware.base import SdrHardwareError
 from sdrplay_recorder.models import (
     OfferResponse,
     SessionState,
@@ -15,10 +16,16 @@ from sdrplay_recorder.models import (
 
 
 class StubService:
-    def __init__(self, *, offer_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        offer_error: Exception | None = None,
+        start_error: Exception | None = None,
+    ) -> None:
         self._running = False
         self._config = StreamConfig()
         self._offer_error = offer_error
+        self._start_error = start_error
         self._status = SessionStatus(
             state=SessionState.STOPPED,
             session_id=None,
@@ -27,6 +34,8 @@ class StubService:
         )
 
     async def start(self, config: StreamConfig | None = None) -> None:
+        if self._start_error is not None:
+            raise self._start_error
         if config is not None:
             self._config = config
         self._running = True
@@ -135,6 +144,28 @@ class TestApi(unittest.TestCase):
 
         self.assertEqual(response.status_code, 409)
         self.assertIn("WebRTC local description / ICE gathering failed", response.json()["detail"])
+
+    def test_webrtc_offer_maps_value_errors_to_bad_request(self) -> None:
+        service = StubService(offer_error=ValueError("offer payload rejected"))
+        app = create_app(service_override=service)
+        with TestClient(app) as client:
+            client.post("/api/stream/start", json={})
+            response = client.post(
+                "/api/webrtc/offer",
+                json={"sdp": "v=0\no=- 0 0 IN IP4 127.0.0.1\n", "type": "offer"},
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["detail"], "offer payload rejected")
+
+    def test_start_stream_maps_hardware_errors_to_internal_server_error(self) -> None:
+        service = StubService(start_error=SdrHardwareError("driver offline"))
+        app = create_app(service_override=service)
+        with TestClient(app) as client:
+            response = client.post("/api/stream/start", json={})
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json()["detail"], "driver offline")
 
 
 if __name__ == "__main__":

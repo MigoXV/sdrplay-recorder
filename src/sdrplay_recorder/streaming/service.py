@@ -9,7 +9,7 @@ from collections.abc import Callable
 import numpy as np
 from aiortc import RTCPeerConnection, RTCSessionDescription
 
-from sdrplay_recorder.hardware import AudioChunk, SdrHardware, SdrHardwareError
+from sdrplay_recorder.hardware import AudioChunk, SdrHardware
 from sdrplay_recorder.models import (
     SessionState,
     StreamConfig,
@@ -72,6 +72,25 @@ class StreamService:
         self._backend_config = current
         return current
 
+    def _mark_error(self, exc: BaseException) -> str:
+        detail = _format_exc(exc)
+        self._last_error = detail
+        self._state = SessionState.ERROR
+        return detail
+
+    async def _close_peer_with_error(
+        self,
+        peer,
+        stage: str,
+        exc: BaseException | None = None,
+    ) -> None:
+        detail = stage if exc is None else f"{stage}: {_format_exc(exc)}"
+        self._last_error = detail
+        await peer.close()
+        if exc is None:
+            raise RuntimeError(detail)
+        raise RuntimeError(detail) from exc
+
     async def start(self, config: StreamConfig | None = None) -> None:
         async with self._lock:
             if self._state in (SessionState.RUNNING, SessionState.STARTING):
@@ -87,9 +106,8 @@ class StreamService:
                 await self._backend.configure(self._backend_config)
                 await self._backend.start()
             except Exception as exc:
-                self._state = SessionState.ERROR
-                self._last_error = f"{type(exc).__name__}: {exc}"
-                raise RuntimeError(f"Failed to start stream: {exc}") from exc
+                detail = self._mark_error(exc)
+                raise RuntimeError(f"Failed to start stream: {detail}") from exc
 
             self._session_id = str(uuid.uuid4())
             self._state = SessionState.RUNNING
@@ -157,28 +175,35 @@ class StreamService:
         try:
             await peer.setRemoteDescription(request)
         except Exception as exc:
-            self._last_error = f"WebRTC remote SDP application failed: {_format_exc(exc)}"
-            await peer.close()
-            raise RuntimeError(self._last_error) from exc
+            await self._close_peer_with_error(
+                peer,
+                "WebRTC remote SDP application failed",
+                exc,
+            )
 
         try:
             answer = await peer.createAnswer()
         except Exception as exc:
-            self._last_error = f"WebRTC answer creation failed: {_format_exc(exc)}"
-            await peer.close()
-            raise RuntimeError(self._last_error) from exc
+            await self._close_peer_with_error(
+                peer,
+                "WebRTC answer creation failed",
+                exc,
+            )
 
         try:
             await peer.setLocalDescription(answer)
         except Exception as exc:
-            self._last_error = f"WebRTC local description / ICE gathering failed: {_format_exc(exc)}"
-            await peer.close()
-            raise RuntimeError(self._last_error) from exc
+            await self._close_peer_with_error(
+                peer,
+                "WebRTC local description / ICE gathering failed",
+                exc,
+            )
 
         if peer.localDescription is None:
-            self._last_error = "WebRTC local description / ICE gathering failed: missing local description"
-            await peer.close()
-            raise RuntimeError(self._last_error)
+            await self._close_peer_with_error(
+                peer,
+                "WebRTC local description / ICE gathering failed: missing local description",
+            )
 
         sid = session_id or (self._session_id or str(uuid.uuid4()))
         self._connected_clients = 1
@@ -220,12 +245,8 @@ class StreamService:
                 await asyncio.sleep(0)
         except asyncio.CancelledError:
             pass
-        except SdrHardwareError as exc:
-            self._last_error = f"{type(exc).__name__}: {exc}"
-            self._state = SessionState.ERROR
         except Exception as exc:  # pragma: no cover - hardware runtime
-            self._last_error = f"{type(exc).__name__}: {exc}"
-            self._state = SessionState.ERROR
+            self._mark_error(exc)
 
 
 def _resample_chunk_to_bytes(chunk: AudioChunk, target_sample_rate: int) -> bytes:
