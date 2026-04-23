@@ -509,7 +509,7 @@ def cli(
     agc: bool = True,
     sample_rate: int = 48_000,
     opus_bitrate: int = 64_000,
-    segment_duration: float = 30.0,
+    segment_duration: float = 300.0,
     output_dir: str = "data-bin/record-webrtc",
     restart: bool = True,
     duration: float = 0.0,
