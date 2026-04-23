@@ -1,5 +1,5 @@
 # ---> Python
-
+*.out
 data-bin/
 model-bin/
 outputs/
