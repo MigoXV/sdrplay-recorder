@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import asyncio
 import signal
+from time import monotonic
 
 import numpy as np
 import httpx
@@ -237,6 +238,10 @@ async def _run(args: SimpleNamespace) -> int:
     segment_samples = 0
     total_samples = 0
     pbar: tqdm | None = None
+    progress_samples = 0
+    last_report_monotonic = 0.0
+    report_interval = max(0.2, float(args.segment_duration) * 0.05 if args.segment_duration > 0 else 0.2)
+    report_min_samples = max(1, int(sample_rate * report_interval))
 
     def _resolve_segment_path(start_at: datetime, end_at: datetime) -> Path:
         assert recording_dir is not None
@@ -284,6 +289,7 @@ async def _run(args: SimpleNamespace) -> int:
     async def _consume_track(track) -> None:
         nonlocal total_samples, segment_index, segment_writer, segment_samples
         nonlocal segment_temp_path, segment_start, recording_dir, recording_started_at, pbar
+        nonlocal progress_samples, last_report_monotonic
 
         if track.kind != "audio":
             return
@@ -318,10 +324,13 @@ async def _run(args: SimpleNamespace) -> int:
                     total_samples += write_count
                     view = view[write_count:]
 
-                    elapsed = write_count / float(sample_rate)
-                    if pbar is not None:
-                        pbar.update(elapsed)
-                        pbar.set_postfix_str(f"已接收 {total_samples / float(sample_rate):.2f} 秒")
+                    if pbar is not None and total_samples - progress_samples >= report_min_samples:
+                        now = monotonic()
+                        if now - last_report_monotonic >= report_interval:
+                            pbar.update((total_samples - progress_samples) / float(sample_rate))
+                            progress_samples = total_samples
+                            last_report_monotonic = now
+                            pbar.set_postfix_str(f"已接收 {total_samples / float(sample_rate):.1f} 秒", refresh=False)
 
                     if segment_samples >= segment_sample_limit:
                         _finalize_segment(full=True)
@@ -330,6 +339,10 @@ async def _run(args: SimpleNamespace) -> int:
         except MediaStreamError:
             stop_event.set()
         finally:
+            if pbar is not None and total_samples > progress_samples:
+                pbar.update((total_samples - progress_samples) / float(sample_rate))
+                progress_samples = total_samples
+                pbar.set_postfix_str(f"已接收 {total_samples / float(sample_rate):.1f} 秒", refresh=False)
             _finalize_segment(full=False)
 
     def _request_stop(*_: object) -> None:
@@ -387,7 +400,14 @@ async def _run(args: SimpleNamespace) -> int:
             print(f"connected to {base_url}, frequency={args.center_frequency} Hz")
             print("press Ctrl+C to stop")
 
-            with tqdm(total=None, unit="秒", desc="累计音频时长", dynamic_ncols=True) as current_bar:
+            with tqdm(
+                total=None,
+                unit="秒",
+                desc="累计音频时长",
+                dynamic_ncols=True,
+                mininterval=0.5,
+                miniters=1,
+            ) as current_bar:
                 pbar = current_bar
                 try:
                     if args.duration > 0:
