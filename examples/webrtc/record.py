@@ -330,7 +330,9 @@ async def _run(args: SimpleNamespace) -> int:
                             pbar.update((total_samples - progress_samples) / float(sample_rate))
                             progress_samples = total_samples
                             last_report_monotonic = now
-                            pbar.set_postfix_str(f"已接收 {total_samples / float(sample_rate):.1f} 秒", refresh=False)
+                            pbar.set_description(
+                                f"累计音频时长: {total_samples / float(sample_rate):.1f}秒"
+                            )
 
                     if segment_samples >= segment_sample_limit:
                         _finalize_segment(full=True)
@@ -342,7 +344,9 @@ async def _run(args: SimpleNamespace) -> int:
             if pbar is not None and total_samples > progress_samples:
                 pbar.update((total_samples - progress_samples) / float(sample_rate))
                 progress_samples = total_samples
-                pbar.set_postfix_str(f"已接收 {total_samples / float(sample_rate):.1f} 秒", refresh=False)
+                pbar.set_description(
+                    f"累计音频时长: {total_samples / float(sample_rate):.1f}秒"
+                )
             _finalize_segment(full=False)
 
     def _request_stop(*_: object) -> None:
@@ -403,10 +407,11 @@ async def _run(args: SimpleNamespace) -> int:
             with tqdm(
                 total=None,
                 unit="秒",
-                desc="累计音频时长",
+                desc="累计音频时长: 0.0秒",
                 dynamic_ncols=True,
                 mininterval=0.5,
                 miniters=1,
+                bar_format="{desc} |{bar}|",
             ) as current_bar:
                 pbar = current_bar
                 try:
