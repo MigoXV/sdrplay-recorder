@@ -89,6 +89,10 @@ class PcmPlaybackBuffer:
                 dropped_samples=self._dropped_samples,
             )
 
+    def buffered_samples(self) -> int:
+        with self._lock:
+            return self._buffered_samples
+
     def _drop_oldest_locked(self, samples_to_drop: int) -> int:
         dropped = 0
         while samples_to_drop > 0 and self._chunks:

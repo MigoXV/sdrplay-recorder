@@ -23,6 +23,13 @@ from sdrplay_recorder.streaming.track import QueueAudioStreamTrack
 BackendFactory = Callable[[], SdrHardware]
 
 
+def _format_exc(exc: BaseException) -> str:
+    message = str(exc).strip()
+    if message:
+        return f"{type(exc).__name__}: {message}"
+    return f"{type(exc).__name__}: {repr(exc)}"
+
+
 class StreamService:
     """Runtime service managing one SDR capture session and one WebRTC peer."""
 
@@ -140,8 +147,6 @@ class StreamService:
         peer = RTCPeerConnection()
         track = QueueAudioStreamTrack(self._queue, self._backend_config.webrtc.target_sample_rate_hz)
         peer.addTrack(track)
-        self._connected_clients = 1
-        self._peer = peer
 
         @peer.on("connectionstatechange")
         def on_conn_change() -> None:
@@ -149,10 +154,35 @@ class StreamService:
                 asyncio.create_task(self._close_peer_connection())
 
         request = RTCSessionDescription(sdp=sdp, type=type)
-        await peer.setRemoteDescription(request)
-        answer = await peer.createAnswer()
-        await peer.setLocalDescription(answer)
+        try:
+            await peer.setRemoteDescription(request)
+        except Exception as exc:
+            self._last_error = f"WebRTC remote SDP application failed: {_format_exc(exc)}"
+            await peer.close()
+            raise RuntimeError(self._last_error) from exc
+
+        try:
+            answer = await peer.createAnswer()
+        except Exception as exc:
+            self._last_error = f"WebRTC answer creation failed: {_format_exc(exc)}"
+            await peer.close()
+            raise RuntimeError(self._last_error) from exc
+
+        try:
+            await peer.setLocalDescription(answer)
+        except Exception as exc:
+            self._last_error = f"WebRTC local description / ICE gathering failed: {_format_exc(exc)}"
+            await peer.close()
+            raise RuntimeError(self._last_error) from exc
+
+        if peer.localDescription is None:
+            self._last_error = "WebRTC local description / ICE gathering failed: missing local description"
+            await peer.close()
+            raise RuntimeError(self._last_error)
+
         sid = session_id or (self._session_id or str(uuid.uuid4()))
+        self._connected_clients = 1
+        self._peer = peer
         self._session_id = sid
         return OfferResponse(sdp=peer.localDescription.sdp, session_id=sid)
 
@@ -185,6 +215,9 @@ class StreamService:
                     _ = self._queue.get_nowait()
                     self._queue.put_nowait(data)
                     self._dropped_frames += 1
+                # Some backends can return immediately without awaiting, so we
+                # yield explicitly to keep the API event loop responsive.
+                await asyncio.sleep(0)
         except asyncio.CancelledError:
             pass
         except SdrHardwareError as exc:

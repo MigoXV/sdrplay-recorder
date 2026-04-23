@@ -58,6 +58,24 @@ def _to_mono_int16(chunk: AudioChunk, target_rate: int) -> np.ndarray:
     return np.clip(resampled, -32768, 32767).astype(np.int16)
 
 
+async def _wait_for_playback_buffer(
+    playback_buffer: PcmPlaybackBuffer,
+    stop_event: asyncio.Event,
+    prebuffer_samples: int,
+    timeout_seconds: float = 3.0,
+) -> None:
+    if prebuffer_samples <= 0:
+        return
+
+    deadline = asyncio.get_running_loop().time() + max(0.0, timeout_seconds)
+    while not stop_event.is_set():
+        if playback_buffer.buffered_samples() >= prebuffer_samples:
+            return
+        if asyncio.get_running_loop().time() >= deadline:
+            return
+        await asyncio.sleep(0.01)
+
+
 def _parse_args_and_run(
     seconds: int,
     sample_rate: int,
@@ -160,6 +178,10 @@ async def _run(args: SimpleNamespace) -> int:
     stop_event = asyncio.Event()
     total_samples = 0
     target_samples = args.seconds * args.sample_rate if args.seconds > 0 else 0
+    prebuffer_samples = min(
+        args.sample_rate,
+        target_samples if target_samples > 0 else max(2048, args.sample_rate // 5),
+    )
 
     wav_path = _build_output_path() if args.record_wav else None
     wav_writer = None
@@ -203,12 +225,14 @@ async def _run(args: SimpleNamespace) -> int:
     prod_task = asyncio.create_task(producer())
 
     try:
+        await _wait_for_playback_buffer(playback_buffer, stop_event, prebuffer_samples)
         with sd.OutputStream(
             samplerate=args.sample_rate,
             channels=args.channels,
             dtype="int16",
             callback=callback,
             blocksize=0,
+            latency="high",
         ) as stream:
             stream.start()
             if target_samples > 0:

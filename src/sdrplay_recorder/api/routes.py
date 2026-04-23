@@ -27,6 +27,13 @@ from sdrplay_recorder.settings import ServiceSettings
 from sdrplay_recorder.streaming import StreamService
 
 
+def _error_detail(exc: BaseException) -> str:
+    detail = str(exc).strip()
+    if detail:
+        return detail
+    return f"{type(exc).__name__}: {repr(exc)}"
+
+
 def build_service_factory(settings: ServiceSettings) -> StreamService:
     def create_soapy() -> SoapySdrPlayBackend:
         if SoapySdrPlayBackend is None:
@@ -98,7 +105,7 @@ def create_app(
         except RuntimeError as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=str(exc),
+                detail=_error_detail(exc),
             ) from exc
         return StreamResponse(status="running", message="stream started")
 
@@ -127,26 +134,26 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=str(exc),
+                detail=_error_detail(exc),
             ) from exc
         except RuntimeError as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=str(exc),
+                detail=_error_detail(exc),
             ) from exc
 
     @app.exception_handler(RuntimeError)
     async def handle_runtime_error(_: Request, exc: RuntimeError):
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
-            content={"detail": str(exc)},
+            content={"detail": _error_detail(exc)},
         )
 
     @app.exception_handler(SdrHardwareError)
     async def handle_hardware_error(_: Request, exc: SdrHardwareError):
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"detail": str(exc)},
+            content={"detail": _error_detail(exc)},
         )
 
     app.include_router(router)

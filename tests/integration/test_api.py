@@ -15,9 +15,10 @@ from sdrplay_recorder.models import (
 
 
 class StubService:
-    def __init__(self) -> None:
+    def __init__(self, *, offer_error: Exception | None = None) -> None:
         self._running = False
         self._config = StreamConfig()
+        self._offer_error = offer_error
         self._status = SessionStatus(
             state=SessionState.STOPPED,
             session_id=None,
@@ -71,6 +72,8 @@ class StubService:
             raise ValueError("offer expected")
         if not self._running:
             raise RuntimeError("not running")
+        if self._offer_error is not None:
+            raise self._offer_error
         return OfferResponse(
             sdp="v=0\no=- 0 0 IN IP4 127.0.0.1\ns=stub\n",
             type="answer",
@@ -115,6 +118,23 @@ class TestApi(unittest.TestCase):
             )
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()["type"], "answer")
+
+    def test_webrtc_offer_surfaces_handshake_phase_detail(self) -> None:
+        service = StubService(
+            offer_error=RuntimeError(
+                "WebRTC local description / ICE gathering failed: TimeoutError: TimeoutError()"
+            )
+        )
+        app = create_app(service_override=service)
+        with TestClient(app) as client:
+            client.post("/api/stream/start", json={})
+            response = client.post(
+                "/api/webrtc/offer",
+                json={"sdp": "v=0\no=- 0 0 IN IP4 127.0.0.1\n", "type": "offer"},
+            )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("WebRTC local description / ICE gathering failed", response.json()["detail"])
 
 
 if __name__ == "__main__":

@@ -5,21 +5,20 @@ from __future__ import annotations
 import typer
 import uvicorn
 
-from fastapi import FastAPI
-
 from sdrplay_recorder.api.routes import create_app
 from sdrplay_recorder.settings import ServiceSettings
 
-
-def build_app() -> FastAPI:
-    return create_app(ServiceSettings())
+app = typer.Typer()
 
 
-def main(
+@app.command()
+def sdplay_webrtc(
     host: str = typer.Option("0.0.0.0", envvar="SDR_PLAY_HOST", show_default=False),
-    port: int = typer.Option(8080, envvar="SDR_PLAY_PORT", show_default=False),
-    queue_maxsize: int = typer.Option(32, envvar="SDR_PLAY_QUEUE_MAXSIZE", show_default=False),
-) -> int:
+    port: int = typer.Option(28901, envvar="SDR_PLAY_PORT", show_default=False),
+    queue_maxsize: int = typer.Option(
+        32, envvar="SDR_PLAY_QUEUE_MAXSIZE", show_default=False
+    ),
+):
     settings = ServiceSettings(
         host=host,
         port=port,
@@ -27,10 +26,11 @@ def main(
     )
     app = create_app(settings)
     uvicorn.run(app, host=settings.host, port=settings.port)
-    return 0
 
 
-app = build_app()
+def main():
+    app()
+
 
 if __name__ == "__main__":
-    typer.run(main)
+    app()

@@ -21,8 +21,9 @@ class QueueAudioStreamTrack(MediaStreamTrack):
     async def recv(self):
         data = await self._queue.get()
         samples = np.frombuffer(data, dtype=np.int16)
-        if samples.ndim == 1:
-            samples = samples.reshape((-1, 1))
+        if samples.ndim != 1:
+            samples = samples.reshape(-1)
+        samples = samples.reshape((1, -1))
 
         # We import av lazily to avoid hard dependency at module import time.
         try:
@@ -33,7 +34,7 @@ class QueueAudioStreamTrack(MediaStreamTrack):
         frame = av.AudioFrame.from_ndarray(
             samples,
             format="s16",
-            layout="mono" if samples.shape[1] == 1 else "stereo",
+            layout="mono",
         )
         frame.sample_rate = self._sample_rate
         frame.time_base = Fraction(1, self._sample_rate)

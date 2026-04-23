@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import math
 import types
@@ -96,7 +97,8 @@ class SoapySdrPlayBackend(SdrHardware):
             raise SdrHardwareError("Hardware not configured")
 
         iq_buffer = np.zeros((1, self._chunk_size), dtype=np.complex64)
-        result = self._device.readStream(
+        result = await asyncio.to_thread(
+            self._device.readStream,
             self._stream,
             [iq_buffer],
             self._chunk_size,
