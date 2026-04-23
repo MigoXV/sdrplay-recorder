@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 
 import numpy as np
 from aiortc import RTCPeerConnection, RTCSessionDescription
@@ -50,6 +51,7 @@ class StreamService:
         self._connected_clients = 0
         self._dropped_frames = 0
         self._peer: RTCPeerConnection | None = None
+        self._track: QueueAudioStreamTrack | None = None
         self._lock = asyncio.Lock()
 
     @property
@@ -140,8 +142,12 @@ class StreamService:
 
     async def _close_peer_connection(self) -> None:
         peer = self._peer
+        track = self._track
         self._peer = None
+        self._track = None
         self._connected_clients = 0
+        if track is not None:
+            track.end()
         if peer is None:
             return
         await peer.close()
@@ -208,6 +214,7 @@ class StreamService:
         sid = session_id or (self._session_id or str(uuid.uuid4()))
         self._connected_clients = 1
         self._peer = peer
+        self._track = track
         self._session_id = sid
         return OfferResponse(sdp=peer.localDescription.sdp, session_id=sid)
 
@@ -247,6 +254,12 @@ class StreamService:
             pass
         except Exception as exc:  # pragma: no cover - hardware runtime
             self._mark_error(exc)
+            await self._close_peer_connection()
+            backend = self._backend
+            self._backend = None
+            if backend is not None:
+                with suppress(Exception):
+                    await backend.stop()
 
 
 def _resample_chunk_to_bytes(chunk: AudioChunk, target_sample_rate: int) -> bytes:

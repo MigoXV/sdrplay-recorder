@@ -196,6 +196,34 @@ async def _best_effort_stop_stream(client: httpx.AsyncClient) -> None:
         await _post_json(client, "POST", "/api/stream/stop", None)
 
 
+async def _stream_stall_reason(client: httpx.AsyncClient) -> str | None:
+    try:
+        response = await client.get("/api/stream/status", timeout=3.0)
+        response.raise_for_status()
+    except httpx.HTTPError:
+        return None
+
+    try:
+        status = response.json()
+    except ValueError:
+        return None
+
+    if not isinstance(status, dict):
+        return None
+
+    state = str(status.get("state", "") or "").strip().lower()
+    last_error = str(status.get("last_error", "") or "").strip()
+    connected_clients = int(status.get("connected_clients", 1) or 0)
+
+    if state == "error":
+        return last_error or "server stream entered error state"
+    if status.get("running", True) is False:
+        return last_error or f"server stream stopped (state={state or 'unknown'})"
+    if connected_clients <= 0:
+        return "server closed the WebRTC client connection"
+    return None
+
+
 async def _run(args: SimpleNamespace) -> int:
     if args.preset:
         freq, label = _preset_frequency(args.preset)
@@ -210,6 +238,7 @@ async def _run(args: SimpleNamespace) -> int:
     callback_frames = max(1, int(args.sample_rate * 0.02))
     prebuffer_samples = max(callback_frames * 12, args.sample_rate // 2)
     rebuffer_event = threading.Event()
+    stream_error: RuntimeError | None = None
     if prebuffer_samples <= 0:
         rebuffer_event.set()
 
@@ -262,16 +291,30 @@ async def _run(args: SimpleNamespace) -> int:
 
             @pc.on("track")
             async def _on_track(track) -> None:
+                nonlocal stream_error
                 print(f"track: kind={track.kind}")
                 if track.kind != "audio":
                     return
 
+                consecutive_timeouts = 0
                 try:
                     while not stop_event.is_set():
-                        frame = await track.recv()
+                        try:
+                            frame = await asyncio.wait_for(track.recv(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            consecutive_timeouts += 1
+                            if consecutive_timeouts >= 3:
+                                reason = await _stream_stall_reason(client)
+                                if reason:
+                                    raise RuntimeError(f"audio stream stalled: {reason}")
+                            continue
+                        consecutive_timeouts = 0
                         mono = _frame_to_mono_int16(frame, args.sample_rate)
                         playback_buffer.push(mono)
                 except MediaStreamError:
+                    stop_event.set()
+                except Exception as exc:
+                    stream_error = RuntimeError(str(exc))
                     stop_event.set()
 
             pc.addTransceiver("audio", direction="recvonly")
@@ -339,6 +382,9 @@ async def _run(args: SimpleNamespace) -> int:
         if args.show_stats:
             status_resp = await client.get("/api/stream/status")
             print(f"server status: {status_resp.text}")
+
+        if stream_error is not None:
+            raise stream_error
 
     return 0
 

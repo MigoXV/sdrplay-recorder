@@ -78,6 +78,37 @@ class FailingStartHardware(SdrHardware):
         raise AssertionError("read_audio_chunk() should never be called")
 
 
+class FailingReadHardware(SdrHardware):
+    def __init__(self, fail_after_event: asyncio.Event | None = None) -> None:
+        self._running = False
+        self._fail_after_event = fail_after_event
+        self._reads_after_event = 0
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    async def configure(self, config: StreamConfig) -> None:
+        del config
+
+    async def start(self) -> None:
+        self._running = True
+
+    async def stop(self) -> None:
+        self._running = False
+
+    async def read_audio_chunk(self) -> AudioChunk:
+        if not self._running:
+            raise RuntimeError("not running")
+        await asyncio.sleep(0.001)
+        if self._fail_after_event is not None and not self._fail_after_event.is_set():
+            return AudioChunk(data=(b"\x00\x00" * 192), sample_rate=48_000, channels=1)
+        self._reads_after_event += 1
+        if self._reads_after_event >= 3:
+            raise SdrHardwareError("device stalled")
+        return AudioChunk(data=(b"\x00\x00" * 192), sample_rate=48_000, channels=1)
+
+
 class TestStreamService(unittest.IsolatedAsyncioTestCase):
     async def test_state_machine(self) -> None:
         service = StreamService(lambda: DummyHardware(), StreamConfig(), queue_maxsize=2)
@@ -210,3 +241,44 @@ class TestStreamService(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("WebRTC local description / ICE gathering failed", str(ctx.exception))
         self.assertIn("TimeoutError", str(ctx.exception))
+
+    async def test_producer_error_closes_peer_and_marks_service_error(self) -> None:
+        fail_after_event = asyncio.Event()
+        service = StreamService(
+            lambda: FailingReadHardware(fail_after_event),
+            StreamConfig(),
+            queue_maxsize=2,
+        )
+        client_pc = RTCPeerConnection()
+
+        try:
+            await service.start()
+            client_pc.addTransceiver("audio", direction="recvonly")
+            offer = await client_pc.createOffer()
+            await client_pc.setLocalDescription(offer)
+
+            answer = await service.create_webrtc_answer(
+                session_id=None,
+                sdp=offer.sdp,
+                type=offer.type,
+            )
+            await client_pc.setRemoteDescription(
+                RTCSessionDescription(sdp=answer.sdp, type=answer.type)
+            )
+            fail_after_event.set()
+
+            status = None
+            for _ in range(100):
+                status = await service.status()
+                if status.state == SessionState.ERROR:
+                    break
+                await asyncio.sleep(0.01)
+
+            self.assertIsNotNone(status)
+            assert status is not None
+            self.assertEqual(status.state, SessionState.ERROR)
+            self.assertEqual(status.connected_clients, 0)
+            self.assertIn("SdrHardwareError: device stalled", status.last_error or "")
+        finally:
+            await client_pc.close()
+            await service.stop()

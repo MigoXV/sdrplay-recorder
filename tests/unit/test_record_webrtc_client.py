@@ -103,6 +103,26 @@ class _FakePeerConnection:
         return None
 
 
+class _StatusResponse:
+    def __init__(self, payload: object) -> None:
+        self._payload = payload
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> object:
+        return self._payload
+
+
+class _StatusClient:
+    def __init__(self, payload: object) -> None:
+        self._payload = payload
+
+    async def get(self, path: str, timeout: float | None = None) -> _StatusResponse:
+        del path, timeout
+        return _StatusResponse(self._payload)
+
+
 class TestRecordWebRtcClient(unittest.TestCase):
     def test_frame_to_mono_int16_supports_current_pyav_signature(self) -> None:
         client = _load_client_module()
@@ -190,5 +210,41 @@ class TestRecordWebRtcClient(unittest.TestCase):
                                 ):
                                     with self.assertRaises(httpx.HTTPStatusError):
                                         await client._run(_build_args())
+
+        asyncio.run(run())
+
+    def test_stream_stall_reason_reports_server_error(self) -> None:
+        client = _load_client_module()
+
+        async def run() -> None:
+            reason = await client._stream_stall_reason(
+                _StatusClient(
+                    {
+                        "state": "error",
+                        "running": False,
+                        "connected_clients": 0,
+                        "last_error": "SdrHardwareError: device stalled",
+                    }
+                )
+            )
+            self.assertEqual(reason, "SdrHardwareError: device stalled")
+
+        asyncio.run(run())
+
+    def test_stream_stall_reason_reports_peer_disconnect(self) -> None:
+        client = _load_client_module()
+
+        async def run() -> None:
+            reason = await client._stream_stall_reason(
+                _StatusClient(
+                    {
+                        "state": "running",
+                        "running": True,
+                        "connected_clients": 0,
+                        "last_error": None,
+                    }
+                )
+            )
+            self.assertEqual(reason, "server closed the WebRTC client connection")
 
         asyncio.run(run())
