@@ -240,8 +240,23 @@ async def _run(args: SimpleNamespace) -> int:
     pbar: tqdm | None = None
     progress_samples = 0
     last_report_monotonic = 0.0
-    report_interval = max(0.2, float(args.segment_duration) * 0.05 if args.segment_duration > 0 else 0.2)
+    report_interval = 0.5
     report_min_samples = max(1, int(sample_rate * report_interval))
+
+    def _refresh_progress() -> None:
+        nonlocal last_report_monotonic
+        if pbar is None:
+            return
+        seconds = total_samples / float(sample_rate)
+        pbar.set_description(f"累计音频时长: {seconds:.1f}秒")
+        pbar.refresh()
+        last_report_monotonic = monotonic()
+
+    def _log_status(message: str) -> None:
+        if pbar is not None:
+            pbar.write(message)
+        else:
+            print(message)
 
     def _resolve_segment_path(start_at: datetime, end_at: datetime) -> Path:
         assert recording_dir is not None
@@ -296,7 +311,10 @@ async def _run(args: SimpleNamespace) -> int:
 
         try:
             while not stop_event.is_set():
-                frame = await track.recv()
+                try:
+                    frame = await asyncio.wait_for(track.recv(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    continue
                 mono = _frame_to_mono_int16(frame, sample_rate)
                 if mono.size == 0:
                     continue
@@ -327,12 +345,8 @@ async def _run(args: SimpleNamespace) -> int:
                     if pbar is not None and total_samples - progress_samples >= report_min_samples:
                         now = monotonic()
                         if now - last_report_monotonic >= report_interval:
-                            pbar.update((total_samples - progress_samples) / float(sample_rate))
                             progress_samples = total_samples
-                            last_report_monotonic = now
-                            pbar.set_description(
-                                f"累计音频时长: {total_samples / float(sample_rate):.1f}秒"
-                            )
+                            _refresh_progress()
 
                     if segment_samples >= segment_sample_limit:
                         _finalize_segment(full=True)
@@ -342,11 +356,8 @@ async def _run(args: SimpleNamespace) -> int:
             stop_event.set()
         finally:
             if pbar is not None and total_samples > progress_samples:
-                pbar.update((total_samples - progress_samples) / float(sample_rate))
                 progress_samples = total_samples
-                pbar.set_description(
-                    f"累计音频时长: {total_samples / float(sample_rate):.1f}秒"
-                )
+                _refresh_progress()
             _finalize_segment(full=False)
 
     def _request_stop(*_: object) -> None:
@@ -369,7 +380,7 @@ async def _run(args: SimpleNamespace) -> int:
             @pc.on("connectionstatechange")
             async def _on_connection_change() -> None:
                 state = pc.connectionState
-                print(f"rtc state: {state}")
+                _log_status(f"rtc state: {state}")
                 if state in {"failed", "closed", "disconnected"}:
                     stop_event.set()
 
@@ -401,8 +412,8 @@ async def _run(args: SimpleNamespace) -> int:
 
             await pc.setRemoteDescription(RTCSessionDescription(sdp=answer["sdp"], type=answer["type"]))
 
-            print(f"connected to {base_url}, frequency={args.center_frequency} Hz")
-            print("press Ctrl+C to stop")
+            _log_status(f"connected to {base_url}, frequency={args.center_frequency} Hz")
+            _log_status("press Ctrl+C to stop")
 
             with tqdm(
                 total=None,
@@ -411,7 +422,7 @@ async def _run(args: SimpleNamespace) -> int:
                 dynamic_ncols=True,
                 mininterval=0.5,
                 miniters=1,
-                bar_format="{desc} |{bar}|",
+                bar_format="{desc}",
             ) as current_bar:
                 pbar = current_bar
                 try:
