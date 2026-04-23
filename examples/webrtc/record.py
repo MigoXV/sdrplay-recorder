@@ -254,23 +254,18 @@ async def _run(args: SimpleNamespace) -> int:
         print(f"preset: {label} {freq} Hz")
 
     base_url = args.server.rstrip("/")
-    stop_event = asyncio.Event()
+    shutdown_event = asyncio.Event()
     sample_rate = args.sample_rate
     segment_sample_limit = max(1, int(round(args.segment_duration * sample_rate)))
-    recording_dir: Path | None = None
-    segment_index = 0
-    segment_writer: wave.Wave_write | None = None
-    segment_temp_path: Path | None = None
-    segment_start: datetime | None = None
-    recording_started_at: datetime | None = None
-    segment_samples = 0
     total_samples = 0
     pbar: tqdm | None = None
     progress_samples = 0
     last_report_monotonic = 0.0
     report_interval = 0.5
     report_min_samples = max(1, int(sample_rate * report_interval))
-    stream_error: RuntimeError | None = None
+    reconnect_delay_seconds = 2.0
+    deadline = monotonic() + args.duration if args.duration > 0 else None
+    reconnect_attempt = 0
 
     def _refresh_progress() -> None:
         nonlocal last_report_monotonic
@@ -287,129 +282,151 @@ async def _run(args: SimpleNamespace) -> int:
         else:
             print(message)
 
-    def _resolve_segment_path(start_at: datetime, end_at: datetime) -> Path:
-        assert recording_dir is not None
-        final_name = f"{_format_beijing_time(start_at)}_{_format_beijing_time(end_at)}.wav"
-        return _suffix_path(recording_dir / final_name)
-
-    def _start_segment() -> None:
-        nonlocal segment_writer, segment_temp_path, segment_start, segment_samples
-        assert recording_dir is not None
-        assert recording_started_at is not None
-        segment_start = recording_started_at + timedelta(seconds=segment_index * args.segment_duration)
-        segment_samples = 0
-        segment_temp_path = recording_dir / f".segment_{segment_index:06d}.wav.tmp"
-        segment_writer = _open_wav(segment_temp_path, sample_rate)
-
-    def _finalize_segment(full: bool) -> None:
-        nonlocal segment_writer, segment_temp_path, segment_samples, segment_start
-        if segment_writer is None or segment_temp_path is None:
-            return
-        if segment_samples <= 0:
-            segment_writer.close()
-            with suppress(FileNotFoundError):
-                segment_temp_path.unlink()
-            segment_writer = None
-            segment_temp_path = None
-            segment_start = None
-            return
-
-        segment_writer.close()
-        segment_writer = None
-
-        assert segment_start is not None
-        if full:
-            end_at = segment_start + timedelta(seconds=args.segment_duration)
-        else:
-            end_at = segment_start + timedelta(seconds=segment_samples / float(sample_rate))
-
-        final_path = _resolve_segment_path(segment_start, end_at)
-        segment_temp_path.replace(final_path)
-
-        segment_temp_path = None
-        segment_start = None
-        segment_samples = 0
-
-    async def _consume_track(track) -> None:
-        nonlocal total_samples, segment_index, segment_writer, segment_samples
-        nonlocal segment_temp_path, segment_start, recording_dir, recording_started_at, pbar
-        nonlocal progress_samples, last_report_monotonic, stream_error
-
-        if track.kind != "audio":
-            return
-
-        consecutive_timeouts = 0
-        try:
-            while not stop_event.is_set():
-                try:
-                    frame = await asyncio.wait_for(track.recv(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    consecutive_timeouts += 1
-                    if consecutive_timeouts >= 3:
-                        reason = await _stream_stall_reason(client)
-                        if reason:
-                            raise RuntimeError(f"audio stream stalled: {reason}")
-                    continue
-                consecutive_timeouts = 0
-                mono = _frame_to_mono_int16(frame, sample_rate)
-                if mono.size == 0:
-                    continue
-
-                if recording_dir is None:
-                    recording_started_at = _beijing_now()
-                    recording_dir = _make_output_dir(Path(args.output_dir))
-
-                view = mono
-                while len(view) > 0 and not stop_event.is_set():
-                    if segment_writer is None:
-                        _start_segment()
-
-                    remaining = max(0, segment_sample_limit - segment_samples)
-                    if remaining == 0:
-                        _finalize_segment(full=True)
-                        segment_index += 1
-                        _start_segment()
-                        remaining = segment_sample_limit - segment_samples
-
-                    write_count = min(len(view), remaining)
-                    frame_chunk = view[:write_count]
-                    segment_writer.writeframes(frame_chunk.tobytes())
-                    segment_samples += write_count
-                    total_samples += write_count
-                    view = view[write_count:]
-
-                    if pbar is not None and total_samples - progress_samples >= report_min_samples:
-                        now = monotonic()
-                        if now - last_report_monotonic >= report_interval:
-                            progress_samples = total_samples
-                            _refresh_progress()
-
-                    if segment_samples >= segment_sample_limit:
-                        _finalize_segment(full=True)
-                        segment_index += 1
-                        _start_segment()
-        except MediaStreamError:
-            stop_event.set()
-        except Exception as exc:
-            stream_error = RuntimeError(str(exc))
-            stop_event.set()
-        finally:
-            if pbar is not None and total_samples > progress_samples:
-                progress_samples = total_samples
-                _refresh_progress()
-            _finalize_segment(full=False)
-
     def _request_stop(*_: object) -> None:
-        stop_event.set()
+        shutdown_event.set()
+
+    def _remaining_seconds() -> float | None:
+        if deadline is None:
+            return None
+        return max(0.0, deadline - monotonic())
 
     loop = asyncio.get_running_loop()
     for sig in (getattr(signal, "SIGINT", None), getattr(signal, "SIGTERM", None)):
         if sig is not None:
             loop.add_signal_handler(sig, _request_stop)
 
-    async with httpx.AsyncClient(base_url=base_url, timeout=30.0) as client:
+    async def _run_session(client: httpx.AsyncClient) -> str | None:
+        nonlocal total_samples, progress_samples
+
+        session_stop_event = asyncio.Event()
+        recording_dir: Path | None = None
+        segment_index = 0
+        segment_writer: wave.Wave_write | None = None
+        segment_temp_path: Path | None = None
+        segment_start: datetime | None = None
+        recording_started_at: datetime | None = None
+        segment_samples = 0
+        reconnect_reason: str | None = None
+        closing_session = False
         pc: RTCPeerConnection | None = None
         stream_started = False
+
+        def _resolve_segment_path(start_at: datetime, end_at: datetime) -> Path:
+            assert recording_dir is not None
+            final_name = f"{_format_beijing_time(start_at)}_{_format_beijing_time(end_at)}.wav"
+            return _suffix_path(recording_dir / final_name)
+
+        def _start_segment() -> None:
+            nonlocal segment_writer, segment_temp_path, segment_start, segment_samples
+            assert recording_dir is not None
+            assert recording_started_at is not None
+            segment_start = recording_started_at + timedelta(seconds=segment_index * args.segment_duration)
+            segment_samples = 0
+            segment_temp_path = recording_dir / f".segment_{segment_index:06d}.wav.tmp"
+            segment_writer = _open_wav(segment_temp_path, sample_rate)
+
+        def _finalize_segment(full: bool) -> None:
+            nonlocal segment_writer, segment_temp_path, segment_samples, segment_start
+            if segment_writer is None or segment_temp_path is None:
+                return
+            if segment_samples <= 0:
+                segment_writer.close()
+                with suppress(FileNotFoundError):
+                    segment_temp_path.unlink()
+                segment_writer = None
+                segment_temp_path = None
+                segment_start = None
+                return
+
+            segment_writer.close()
+            segment_writer = None
+
+            assert segment_start is not None
+            if full:
+                end_at = segment_start + timedelta(seconds=args.segment_duration)
+            else:
+                end_at = segment_start + timedelta(seconds=segment_samples / float(sample_rate))
+
+            final_path = _resolve_segment_path(segment_start, end_at)
+            segment_temp_path.replace(final_path)
+
+            segment_temp_path = None
+            segment_start = None
+            segment_samples = 0
+
+        async def _consume_track(track) -> None:
+            nonlocal total_samples, segment_index, segment_writer, segment_samples
+            nonlocal segment_temp_path, segment_start, recording_dir, recording_started_at
+            nonlocal progress_samples, reconnect_reason
+
+            if track.kind != "audio":
+                return
+
+            consecutive_timeouts = 0
+            try:
+                while not shutdown_event.is_set() and not session_stop_event.is_set():
+                    try:
+                        frame = await asyncio.wait_for(track.recv(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        consecutive_timeouts += 1
+                        if consecutive_timeouts >= 3:
+                            reason = await _stream_stall_reason(client)
+                            if reason:
+                                raise RuntimeError(f"audio stream stalled: {reason}")
+                        continue
+
+                    consecutive_timeouts = 0
+                    mono = _frame_to_mono_int16(frame, sample_rate)
+                    if mono.size == 0:
+                        continue
+
+                    if recording_dir is None:
+                        recording_started_at = _beijing_now()
+                        recording_dir = _make_output_dir(Path(args.output_dir))
+                        _log_status(f"recording dir: {recording_dir}")
+
+                    view = mono
+                    while len(view) > 0 and not shutdown_event.is_set() and not session_stop_event.is_set():
+                        if segment_writer is None:
+                            _start_segment()
+
+                        remaining = max(0, segment_sample_limit - segment_samples)
+                        if remaining == 0:
+                            _finalize_segment(full=True)
+                            segment_index += 1
+                            _start_segment()
+                            remaining = segment_sample_limit - segment_samples
+
+                        write_count = min(len(view), remaining)
+                        frame_chunk = view[:write_count]
+                        segment_writer.writeframes(frame_chunk.tobytes())
+                        segment_samples += write_count
+                        total_samples += write_count
+                        view = view[write_count:]
+
+                        if pbar is not None and total_samples - progress_samples >= report_min_samples:
+                            now = monotonic()
+                            if now - last_report_monotonic >= report_interval:
+                                progress_samples = total_samples
+                                _refresh_progress()
+
+                        if segment_samples >= segment_sample_limit:
+                            _finalize_segment(full=True)
+                            segment_index += 1
+                            _start_segment()
+            except MediaStreamError:
+                if reconnect_reason is None and not shutdown_event.is_set():
+                    reconnect_reason = "media stream ended"
+                session_stop_event.set()
+            except Exception as exc:
+                reconnect_reason = str(exc)
+                session_stop_event.set()
+            finally:
+                if pbar is not None and total_samples > progress_samples:
+                    progress_samples = total_samples
+                    _refresh_progress()
+                _finalize_segment(full=False)
+
         try:
             await _wait_for_server(client, timeout_seconds=args.wait_server)
             await _ensure_stream_started(client, args)
@@ -418,10 +435,13 @@ async def _run(args: SimpleNamespace) -> int:
 
             @pc.on("connectionstatechange")
             async def _on_connection_change() -> None:
+                nonlocal reconnect_reason
                 state = pc.connectionState
                 _log_status(f"rtc state: {state}")
-                if state in {"failed", "closed", "disconnected"}:
-                    stop_event.set()
+                if state in {"failed", "closed", "disconnected"} and not closing_session:
+                    if reconnect_reason is None and not shutdown_event.is_set():
+                        reconnect_reason = f"rtc state changed to {state}"
+                    session_stop_event.set()
 
             @pc.on("track")
             async def _on_track(track) -> None:
@@ -454,35 +474,56 @@ async def _run(args: SimpleNamespace) -> int:
             _log_status(f"connected to {base_url}, frequency={args.center_frequency} Hz")
             _log_status("press Ctrl+C to stop")
 
-            with tqdm(
-                total=None,
-                unit="秒",
-                desc="累计音频时长: 0.0秒",
-                dynamic_ncols=True,
-                mininterval=0.5,
-                miniters=1,
-                bar_format="{desc}",
-            ) as current_bar:
-                pbar = current_bar
-                try:
-                    if args.duration > 0:
-                        await asyncio.wait_for(stop_event.wait(), timeout=args.duration)
-                    else:
-                        await stop_event.wait()
-                finally:
-                    pbar = None
-                    _finalize_segment(full=False)
+            remaining_seconds = _remaining_seconds()
+            if remaining_seconds is not None:
+                await asyncio.wait_for(session_stop_event.wait(), timeout=remaining_seconds)
+            else:
+                await session_stop_event.wait()
+        except asyncio.TimeoutError:
+            shutdown_event.set()
         except KeyboardInterrupt:
-            pass
+            shutdown_event.set()
+        except Exception as exc:
+            reconnect_reason = str(exc)
         finally:
-            stop_event.set()
+            session_stop_event.set()
             if stream_started:
                 await _best_effort_stop_stream(client)
             if pc is not None:
+                closing_session = True
                 await pc.close()
 
-    if stream_error is not None:
-        raise stream_error
+        return reconnect_reason
+
+    async with httpx.AsyncClient(base_url=base_url, timeout=30.0) as client:
+        with tqdm(
+            total=None,
+            unit="秒",
+            desc="累计音频时长: 0.0秒",
+            dynamic_ncols=True,
+            mininterval=0.5,
+            miniters=1,
+            bar_format="{desc}",
+        ) as current_bar:
+            pbar = current_bar
+            while not shutdown_event.is_set():
+                remaining_seconds = _remaining_seconds()
+                if remaining_seconds is not None and remaining_seconds <= 0:
+                    break
+
+                reconnect_attempt += 1
+                if reconnect_attempt > 1:
+                    _log_status(f"reconnect attempt #{reconnect_attempt}")
+
+                reconnect_reason = await _run_session(client)
+                if shutdown_event.is_set():
+                    break
+                if reconnect_reason is None:
+                    break
+
+                _log_status(f"stream interrupted, reconnecting in {reconnect_delay_seconds:.1f}s: {reconnect_reason}")
+                await asyncio.sleep(reconnect_delay_seconds)
+            pbar = None
 
     return 0
 
