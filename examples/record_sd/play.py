@@ -6,64 +6,30 @@ configure -> start -> read_audio_chunk -> playback.
 
 from __future__ import annotations
 
-import argparse
-import asyncio
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+import asyncio
 
 import numpy as np
+import typer
 
-from sdrplay_recorder.hardware import AudioChunk, SdrHardwareError, MockSdrBackend, SoapySdrPlayBackend
+from sdrplay_recorder.hardware import AudioChunk, SdrHardwareError, SoapySdrPlayBackend
 from sdrplay_recorder.models import DemodMode, StreamConfig
 from sdrplay_recorder.streaming.audio_buffer import PcmPlaybackBuffer
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Realtime SDR playback demo")
-    parser.add_argument(
-        "--backend",
-        choices=("soapy", "mock"),
-        default="soapy",
-        help="Backend to use",
-    )
-    parser.add_argument("--seconds", type=int, default=0, help="Stop after N seconds, 0 means continuous")
-    parser.add_argument("--sample-rate", type=int, default=48_000, help="PCM output sample rate")
-    parser.add_argument("--channels", type=int, default=1, choices=[1], help="Output channels")
-    parser.add_argument(
-        "--center-frequency",
-        type=int,
-        default=90_500_000,
-        help="SDR center frequency (Hz)",
-    )
-    parser.add_argument(
-        "--rf-sample-rate",
-        type=int,
-        default=1_000_000,
-        help="Hardware/tuner sampling rate (Hz)",
-    )
-    parser.add_argument("--rf-bandwidth", type=int, default=200_000, help="RF bandwidth (Hz)")
-    parser.add_argument("--ppm", type=float, default=0.0, help="Tuner frequency correction in ppm")
-    parser.add_argument("--audio-gain", type=float, default=1.0, help="Audio gain for demod chain")
-    parser.add_argument(
-        "--deemphasis-us",
-        type=float,
-        default=50.0,
-        help="FM deemphasis constant in microseconds",
-    )
-    parser.add_argument(
-        "--demod-mode",
-        choices=[mode.value for mode in DemodMode],
-        default=DemodMode.FM.value,
-        help="Demod mode",
-    )
-    parser.add_argument("--if-gain-db", type=float, default=None, help="IF gain (manual mode)")
-    parser.add_argument("--agc", action="store_true", default=True, help="Enable AGC")
-    parser.add_argument(
-        "--record-wav",
-        action="store_true",
-        help="Also dump captured PCM to data-bin/record_sd/{timestamp}.wav",
-    )
-    return parser.parse_args()
+def _validate_options(
+    seconds: int,
+    channels: int,
+    demod_mode: str,
+) -> None:
+    if seconds < 0:
+        raise typer.BadParameter("--seconds must be >= 0")
+    if channels != 1:
+        raise typer.BadParameter("--channels currently only supports 1")
+    if demod_mode not in [mode.value for mode in DemodMode]:
+        raise typer.BadParameter("--demod-mode must be one of FM/AM/USB/LSB/RAW_PASSTHROUGH")
 
 
 def _build_output_path() -> Path:
@@ -92,22 +58,89 @@ def _to_mono_int16(chunk: AudioChunk, target_rate: int) -> np.ndarray:
     return np.clip(resampled, -32768, 32767).astype(np.int16)
 
 
-async def main() -> int:
-    args = parse_args()
+def _parse_args_and_run(
+    seconds: int,
+    sample_rate: int,
+    channels: int,
+    center_frequency: int,
+    rf_sample_rate: int,
+    rf_bandwidth: int,
+    ppm: float,
+    audio_gain: float,
+    deemphasis_us: float,
+    demod_mode: str,
+    if_gain_db: float | None,
+    agc: bool,
+    record_wav: bool,
+) -> int:
+    _validate_options(
+        seconds=seconds,
+        channels=channels,
+        demod_mode=demod_mode,
+    )
+    args = SimpleNamespace(
+        seconds=seconds,
+        sample_rate=sample_rate,
+        channels=channels,
+        center_frequency=center_frequency,
+        rf_sample_rate=rf_sample_rate,
+        rf_bandwidth=rf_bandwidth,
+        ppm=ppm,
+        audio_gain=audio_gain,
+        deemphasis_us=deemphasis_us,
+        demod_mode=demod_mode,
+        if_gain_db=if_gain_db,
+        agc=agc,
+        record_wav=record_wav,
+    )
+    return asyncio.run(_run(args))
 
+
+def main(
+    seconds: int = 0,
+    sample_rate: int = 48_000,
+    channels: int = 1,
+    center_frequency: int = 90_500_000,
+    rf_sample_rate: int = 1_000_000,
+    rf_bandwidth: int = 200_000,
+    ppm: float = 0.0,
+    audio_gain: float = 1.0,
+    deemphasis_us: float = 50.0,
+    demod_mode: str = DemodMode.FM.value,
+    if_gain_db: float | None = None,
+    agc: bool = True,
+    record_wav: bool = False,
+) -> None:
+    raise SystemExit(
+        _parse_args_and_run(
+            seconds=seconds,
+            sample_rate=sample_rate,
+            channels=channels,
+            center_frequency=center_frequency,
+            rf_sample_rate=rf_sample_rate,
+            rf_bandwidth=rf_bandwidth,
+            ppm=ppm,
+            audio_gain=audio_gain,
+            deemphasis_us=deemphasis_us,
+            demod_mode=demod_mode,
+            if_gain_db=if_gain_db,
+            agc=agc,
+            record_wav=record_wav,
+        )
+    )
+
+
+async def _run(args: SimpleNamespace) -> int:
     try:
         import sounddevice as sd  # type: ignore
     except Exception as exc:  # pragma: no cover - missing optional dependency
         print("sounddevice is not installed. Install with: pip install sounddevice")
         return 2
 
-    if args.backend == "mock":
-        backend = MockSdrBackend()
-    else:
-        if SoapySdrPlayBackend is None:
-            print("Soapy backend not available, use --backend mock or install SoapySDR")
-            return 3
-        backend = SoapySdrPlayBackend()
+    if SoapySdrPlayBackend is None:
+        print("Soapy backend not available; install SoapySDR")
+        return 3
+    backend = SoapySdrPlayBackend()
 
     config = StreamConfig()
     config.tuning.center_frequency_hz = args.center_frequency
@@ -210,4 +243,4 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main()))
+    typer.run(main)

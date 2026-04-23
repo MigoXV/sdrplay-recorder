@@ -9,7 +9,6 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
 from sdrplay_recorder.hardware import (
-    MockSdrBackend,
     SoapySdrPlayBackend,
     SdrHardwareError,
 )
@@ -29,18 +28,13 @@ from sdrplay_recorder.streaming import StreamService
 
 
 def build_service_factory(settings: ServiceSettings) -> StreamService:
-    def create_mock() -> MockSdrBackend:
-        return MockSdrBackend()
-
-    def create_soap() -> SoapySdrPlayBackend:
+    def create_soapy() -> SoapySdrPlayBackend:
         if SoapySdrPlayBackend is None:
             raise RuntimeError("SoapySDR dependency not installed.")
         return SoapySdrPlayBackend()
 
-    def factory() -> MockSdrBackend | SoapySdrPlayBackend:
-        if settings.backend.lower() == "soapy":
-            return create_soap()
-        return create_mock()
+    def factory() -> SoapySdrPlayBackend:
+        return create_soapy()
 
     return StreamService(factory, StreamConfig(), queue_maxsize=settings.queue_maxsize)
 

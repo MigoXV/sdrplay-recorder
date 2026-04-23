@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import signal
-from pathlib import Path
-import sys
 import time
+from pathlib import Path
+from types import SimpleNamespace
+import sys
 
 import numpy as np
 import httpx
 from aiortc import RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import MediaStreamError
-
+import typer
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 SRC_DIR = ROOT_DIR / "src"
@@ -23,44 +23,14 @@ if SRC_DIR.exists() and str(SRC_DIR) not in sys.path:
 from sdrplay_recorder.streaming.audio_buffer import PcmPlaybackBuffer
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Realtime WebRTC SDR playback client")
-    parser.add_argument(
-        "--server",
-        default="http://127.0.0.1:8081",
-        help="SDR recorder base URL",
-    )
-    parser.add_argument(
-        "--preset",
-        choices=("atis", "tower", "ground", "app1", "app2", "app3"),
-        help="Optional preset frequency for Huanghua airport",
-    )
-    parser.add_argument("--center-frequency", type=int, default=90_500_000)
-    parser.add_argument("--rf-sample-rate", type=int, default=1_000_000)
-    parser.add_argument("--rf-bandwidth", type=int, default=200_000)
-    parser.add_argument("--ppm", type=float, default=0.0)
-    parser.add_argument("--audio-gain", type=float, default=2.0)
-    parser.add_argument("--deemphasis-us", type=float, default=50.0)
-    parser.add_argument(
-        "--demod-mode",
-        choices=["fm", "am", "usb", "lsb", "raw_passthrough"],
-        default="fm",
-    )
-    parser.add_argument("--if-gain-db", type=float, default=None)
-    parser.add_argument("--agc", action="store_true", default=True)
-    parser.add_argument("--sample-rate", type=int, default=48_000)
-    parser.add_argument("--opus-bitrate", type=int, default=64_000)
-    parser.add_argument("--restart", action="store_true", default=True, help="Restart service stream if already running")
-    parser.add_argument("--no-restart", dest="restart", action="store_false")
-    parser.add_argument("--duration", type=float, default=0.0, help="Auto stop after N seconds (0 means continuous)")
-    parser.add_argument(
-        "--wait-server",
-        type=float,
-        default=12.0,
-        help="Seconds to wait for server before giving up",
-    )
-    parser.add_argument("--show-stats", action="store_true", default=False)
-    return parser.parse_args()
+def _validate_options(
+    preset: str | None,
+    demod_mode: str,
+) -> None:
+    if preset is not None and preset not in ("atis", "tower", "ground", "app1", "app2", "app3"):
+        raise typer.BadParameter("--preset must be one of: atis, tower, ground, app1, app2, app3")
+    if demod_mode not in ["fm", "am", "usb", "lsb", "raw_passthrough"]:
+        raise typer.BadParameter("--demod-mode must be one of fm/am/usb/lsb/raw_passthrough")
 
 
 def _preset_frequency(name: str) -> tuple[int, str]:
@@ -99,7 +69,7 @@ def _to_mono_int16(samples: np.ndarray) -> np.ndarray:
     return arr.mean(axis=0).astype(np.int16, copy=False)
 
 
-def _build_config(args: argparse.Namespace) -> dict:
+def _build_config(args: SimpleNamespace) -> dict:
     config: dict = {
         "tuning": {
             "center_frequency_hz": args.center_frequency,
@@ -156,7 +126,7 @@ async def _wait_for_server(client: httpx.AsyncClient, timeout_seconds: float) ->
     raise RuntimeError("server health check failed")
 
 
-async def _ensure_stream_started(client: httpx.AsyncClient, args: argparse.Namespace) -> None:
+async def _ensure_stream_started(client: httpx.AsyncClient, args: SimpleNamespace) -> None:
     config = _build_config(args)
     try:
         await _post_json(client, "POST", "/api/stream/start", {"config": config})
@@ -195,9 +165,7 @@ async def _stop_stream(client: httpx.AsyncClient) -> None:
         pass
 
 
-async def main() -> int:
-    args = parse_args()
-
+async def _run(args: SimpleNamespace) -> int:
     if args.preset:
         freq, label = _preset_frequency(args.preset)
         args.center_frequency = freq
@@ -339,5 +307,47 @@ async def main() -> int:
     return 0
 
 
+def main(
+    server: str = "http://127.0.0.1:8081",
+    preset: str | None = None,
+    center_frequency: int = 90_500_000,
+    rf_sample_rate: int = 1_000_000,
+    rf_bandwidth: int = 200_000,
+    ppm: float = 0.0,
+    audio_gain: float = 2.0,
+    deemphasis_us: float = 50.0,
+    demod_mode: str = "fm",
+    if_gain_db: float | None = None,
+    agc: bool = True,
+    sample_rate: int = 48_000,
+    opus_bitrate: int = 64_000,
+    restart: bool = True,
+    duration: float = 0.0,
+    wait_server: float = 12.0,
+    show_stats: bool = False,
+) -> None:
+    _validate_options(preset, demod_mode)
+    args = SimpleNamespace(
+        server=server,
+        preset=preset,
+        center_frequency=center_frequency,
+        rf_sample_rate=rf_sample_rate,
+        rf_bandwidth=rf_bandwidth,
+        ppm=ppm,
+        audio_gain=audio_gain,
+        deemphasis_us=deemphasis_us,
+        demod_mode=demod_mode,
+        if_gain_db=if_gain_db,
+        agc=agc,
+        sample_rate=sample_rate,
+        opus_bitrate=opus_bitrate,
+        restart=restart,
+        duration=duration,
+        wait_server=wait_server,
+        show_stats=show_stats,
+    )
+    raise SystemExit(asyncio.run(_run(args)))
+
+
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main()))
+    typer.run(main)

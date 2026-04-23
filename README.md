@@ -1,6 +1,6 @@
 # sdrplay-recorder
 
-SDRplay 音频推流服务（FastAPI + WebRTC），采用可热插拔硬件适配层，默认走 Mock 后端，支持通过 RESTful API 配置 SDR 参数与 WebRTC 会话。
+SDRplay 音频推流服务（FastAPI + WebRTC），基于 SoapySDR 后端，支持通过 RESTful API 配置 SDR 参数与 WebRTC 会话。
 
 ## 运行
 
@@ -20,7 +20,6 @@ poetry run sdrplay-recorder
 - `SDR_PLAY_HOST`: 服务监听地址，默认 `0.0.0.0`
 - `SDR_PLAY_PORT`: 服务端口，默认 `8080`
 - `SDR_PLAY_QUEUE_MAXSIZE`: 音频队列长度，默认 `32`
-- `SDR_PLAY_BACKEND`: `mock`（默认）或 `soapy`
 
 ## API 约定
 
@@ -48,4 +47,4 @@ poetry run sdrplay-recorder
 
 ## 注意
 
-当前实现默认不强制鉴权，`POST /api/webrtc/offer` 需要先调用 `/api/stream/start`。
+当前实现默认不强制鉴权，`POST /api/webrtc/offer` 需要先调用 `/api/stream/start`。运行前请确保 SoapySDR 及对应硬件驱动已正确安装。
